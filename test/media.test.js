@@ -63,8 +63,30 @@ test('summarizeAudioFiles', () => {
       { path: '/lib/A/1.mp3', codec: 'mp3', bitrateKbps: 128, channels: 2 },
       { path: '/lib/A/2.mp3', codec: 'mp3', bitrateKbps: 192, channels: 2 },
     ]),
-    { fileCount: 2, path: '/lib/A', codec: 'mp3', bitrate: '192k', channels: 2 },
+    { fileCount: 2, path: '/lib/A', codec: 'mp3', bitrate: '192k', sizeBytes: null, channels: 2 },
   );
+  assert.equal(
+    media.summarizeAudioFiles([{ path: '/a/b.m4b', codec: 'aac', bitrateKbps: 64, sizeBytes: 1000, channels: 1 }]).sizeBytes,
+    1000,
+  );
+});
+
+test('totalSizeBytes sums sizes and refuses a partial total', () => {
+  assert.equal(media.totalSizeBytes([]), null);
+  assert.equal(media.totalSizeBytes([{ sizeBytes: 100 }, { sizeBytes: 250 }]), 350);
+  assert.equal(media.totalSizeBytes([{ sizeBytes: 100 }, { sizeBytes: null }]), null);
+});
+
+test('formatBytes and describeSizeChange', () => {
+  assert.equal(media.formatBytes(512), '512 B');
+  assert.equal(media.formatBytes(1536), '1.5 KB');
+  assert.equal(media.formatBytes(432_316_006), '412.3 MB');
+  assert.equal(media.formatBytes(2.5 * 1024 ** 3), '2.5 GB');
+  assert.equal(media.describeSizeChange(400 * 1024 ** 2, 200 * 1024 ** 2), '400.0 MB -> 200.0 MB, 50% smaller');
+  assert.equal(media.describeSizeChange(100 * 1024 ** 2, 112 * 1024 ** 2), '100.0 MB -> 112.0 MB, 12% larger');
+  assert.equal(media.describeSizeChange(1000, 1001), '1000 B -> 1001 B, about the same size');
+  assert.equal(media.describeSizeChange(null, 1000), null);
+  assert.equal(media.describeSizeChange(1000, undefined), null);
 });
 
 test('singleFileDecision never re-encodes a book this converter already encoded at target', () => {

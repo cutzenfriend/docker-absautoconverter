@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const { PAGE_SIZE } = require('./abs-client');
-const { describeError, isClientError } = require('./log');
+const { describeError, isClientError, formatClock, formatDuration } = require('./log');
 const media = require('./media');
 const { ScanCache, SINGLE_FILE, SKIPPED_M4B, ENCODED } = require('./scan-cache');
 
@@ -39,14 +39,19 @@ function progressBar(percent) {
  * Pending outcomes are in memory; failure counts live in the injected
  * FailureTracker and scan results in the injected ScanCache (both optionally
  * persisted). The scan cache is flushed once at the end of every cycle.
+ *
+ * Outcomes are tallied per batch (everything started since the converter was
+ * last idle). When the last pending outcome resolves, one summary line is
+ * logged for the whole batch.
  */
 class Converter {
   /**
-   * @param {{ config: object, client: import('./abs-client').AbsClient, failures: import('./failures').FailureTracker, scanCache?: ScanCache, log: (msg: string) => void }} deps
-   *   scanCache defaults to an in-memory cache
+   * @param {{ config: object, client: import('./abs-client').AbsClient, failures: import('./failures').FailureTracker, scanCache?: ScanCache, log: (msg: string) => void, now?: () => Date }} deps
+   *   scanCache defaults to an in-memory cache; `now` is injectable for tests
    */
-  constructor({ config, client, failures, scanCache, log }) {
+  constructor({ config, client, failures, scanCache, log, now }) {
     this.config = config;
+    this.now = now || (() => new Date());
     this.client = client;
     this.failures = failures;
     this.log = log;
@@ -60,15 +65,22 @@ class Converter {
     /** libraryId → display label; filled by resolveLibraryLabels() */
     this.libraryLabels = new Map();
     this.libraryLabelsResolved = false;
+    /** Outcome tally for the current batch; see recordOutcome() */
+    this.batch = emptyBatch();
+    /** True while runCycle() runs; the batch summary then waits for its end */
+    this.cycleRunning = false;
   }
 
   /** Run one full cycle, then persist scan results. Never throws for expected API errors. */
   async runCycle() {
+    this.cycleRunning = true;
     try {
       await this.runCycleSteps();
     } finally {
+      this.cycleRunning = false;
       this.scanCache.flush();
     }
+    this.maybeFinishBatch();
   }
 
   async runCycleSteps() {
@@ -153,6 +165,7 @@ class Converter {
   /**
    * Live progress from Audiobookshelf (task_progress). Only books this
    * converter started are reported, once per PROGRESS_MILESTONES entry crossed.
+   * Encode lines carry a rough ETA; embeds take seconds, so theirs don't.
    * @param {string} itemId
    * @param {number} progress 0-100
    */
@@ -164,29 +177,96 @@ class Converter {
     if (step <= (pending.progressStep || 0)) return;
     pending.progressStep = step;
     const what = pending.embed ? 'Embedding metadata' : 'Encoding';
-    this.logFor(pending.libraryId)(`${what}: ${pending.title} ${progressBar(step)}`);
+    const eta = pending.embed ? null : this.describeEta(pending, progress);
+    this.logFor(pending.libraryId)(`${what}: ${pending.title} ${progressBar(step)}${eta ? ` (${eta})` : ''}`);
+  }
+
+  /**
+   * Linear estimate of an encode's remaining time: the time so far, scaled to
+   * the share still to do. ffmpeg's rate is steady, but the estimate leaves
+   * out the m4b being moved into place after 100%, and encodes speed up when
+   * parallel ones finish, so it's only a rough guide.
+   * @param {{ startedAt: string }} pending
+   * @param {number} progress 0-100, the actual value (not the milestone)
+   * @returns {string | null} e.g. "~3m 10s left, ETA 12:12"; null if unknowable
+   */
+  describeEta(pending, progress) {
+    const now = this.now();
+    const elapsedMs = now.getTime() - Date.parse(pending.startedAt);
+    if (!(elapsedMs > 0) || !(progress > 0) || progress >= 100) return null;
+    const remainingMs = elapsedMs * (100 - progress) / progress;
+    return `~${formatDuration(remainingMs)} left, ETA ${formatClock(new Date(now.getTime() + remainingMs), now)}`;
   }
 
   /**
    * Audiobookshelf reported a task finished (task_finished socket event).
-   * For an encode this converter started, check the outcome now, so the
-   * completion line and conversion log entry appear when the book is done
-   * instead of on the next cron cycle (and can't be lost to a restart in
-   * between). Anything else is left to the next cycle.
+   * For an encode or metadata embed this converter started, check the outcome
+   * now, so the completion line and conversion log entry appear when the book
+   * is done instead of on the next cron cycle (and can't be lost to a restart
+   * in between). Unknown items are ignored.
    * @param {string} itemId
    * @param {{ isFailed?: boolean, error?: string | null }} [task] the task as ABS sent it
+   * @returns {Promise<boolean>} true if this resolved the last pending outcome
+   *   of a batch (its summary has been logged)
    */
   async handleTaskFinished(itemId, task = {}) {
     const pending = this.pending.get(itemId);
-    if (!pending || pending.embed || pending.resolving) return;
+    if (!pending || pending.resolving) return false;
     if (task.isFailed) {
-      this.logFor(pending.libraryId)(`Audiobookshelf reported the encode of "${pending.title}" as failed${task.error ? `: ${task.error}` : ''}`);
+      const what = pending.embed ? 'metadata embed' : 'encode';
+      this.logFor(pending.libraryId)(`Audiobookshelf reported the ${what} of "${pending.title}" as failed${task.error ? `: ${task.error}` : ''}`);
     }
     try {
-      await this.checkEncodeOutcome(itemId, pending);
+      if (pending.embed) await this.checkEmbedOutcome(itemId, pending);
+      else await this.checkEncodeOutcome(itemId, pending);
     } finally {
       this.scanCache.flush();
     }
+    return this.maybeFinishBatch();
+  }
+
+  // ------------------------------------------------------------ batch summary
+
+  /**
+   * Remove a resolved item from `pending` and count its result.
+   * @param {string} itemId
+   * @param {'converted' | 'embedded' | 'failed' | 'unknown'} result
+   * @param {{ beforeBytes?: number | null, afterBytes?: number | null }} [sizes] for conversions
+   */
+  recordOutcome(itemId, result, sizes = {}) {
+    this.pending.delete(itemId);
+    const batch = this.batch;
+    batch[result]++;
+    if (result === 'converted') {
+      if (sizes.beforeBytes > 0 && sizes.afterBytes > 0) {
+        batch.beforeBytes += sizes.beforeBytes;
+        batch.afterBytes += sizes.afterBytes;
+      } else {
+        batch.sizesComplete = false;
+      }
+    }
+  }
+
+  /**
+   * Log the batch summary once nothing is pending. Inside a cycle this waits
+   * for the cycle's end, which may start new work that joins the same batch.
+   * @returns {boolean} whether a summary was logged
+   */
+  maybeFinishBatch() {
+    if (this.cycleRunning || this.pending.size > 0) return false;
+    const b = this.batch;
+    if (b.converted + b.embedded + b.failed + b.unknown === 0) return false;
+    const parts = [];
+    if (b.converted > 0) {
+      const sizeText = b.sizesComplete ? media.describeSizeChange(b.beforeBytes, b.afterBytes) : null;
+      parts.push(`${b.converted} converted${sizeText ? ` (${sizeText})` : ''}`);
+    }
+    if (b.embedded > 0) parts.push(`${b.embedded} metadata embed(s)`);
+    parts.push(`${b.failed} failed`);
+    if (b.unknown > 0) parts.push(`${b.unknown} with unknown outcome`);
+    this.log(`All work finished: ${parts.join(', ')}`);
+    this.batch = emptyBatch();
+    return true;
   }
 
   /** True if the item has a running/queued task or an unresolved outcome. */
@@ -201,20 +281,20 @@ class Converter {
     pending.checkAttempts = (pending.checkAttempts || 0) + 1;
     if (pending.checkAttempts >= MAX_OUTCOME_CHECKS) {
       this.logFor(pending.libraryId)(`Warning: could not determine ${what} outcome for "${pending.title}", giving up`);
-      this.pending.delete(itemId);
+      this.recordOutcome(itemId, 'unknown');
     }
   }
 
   async processPending(tasks) {
     for (const [itemId, pending] of [...this.pending]) {
+      // Resolved or being checked via task_finished since the snapshot was taken
+      if (this.pending.get(itemId) !== pending || pending.resolving) continue;
       if (pending.embed) {
         // Queued embeds are not in the task list yet, so check the queue too
         if (!tasks.embedBusyItemIds.has(itemId)) await this.checkEmbedOutcome(itemId, pending);
         continue;
       }
       if (tasks.activeItemIds.has(itemId)) continue; // still running
-      // Resolved or being checked via task_finished since the snapshot was taken
-      if (this.pending.get(itemId) !== pending || pending.resolving) continue;
       await this.checkEncodeOutcome(itemId, pending);
     }
   }
@@ -260,7 +340,7 @@ class Converter {
     const files = details.files;
     if (files.length === 0) {
       this.logFor(pending.libraryId)(`Warning: "${pending.title}" has no audio files anymore, cannot determine conversion outcome`);
-      this.pending.delete(itemId);
+      this.recordOutcome(itemId, 'unknown');
       return;
     }
 
@@ -269,7 +349,12 @@ class Converter {
       const after = media.summarizeAudioFiles(files);
       const before = pending.before;
       const beforeText = before ? `${before.fileCount} file(s), ${before.codec || '?'} @ ${before.bitrate || '?'}` : 'unknown source';
-      this.logFor(pending.libraryId)(`Conversion completed: ${pending.title} (${beforeText} -> ${after.codec || '?'} @ ${after.bitrate || '?'})`);
+      const finishedAt = this.now();
+      const extras = [
+        media.describeSizeChange(before && before.sizeBytes, after.sizeBytes),
+        `took ${formatDuration(finishedAt.getTime() - Date.parse(pending.startedAt))}`,
+      ].filter(Boolean);
+      this.logFor(pending.libraryId)(`Conversion completed: ${pending.title} (${beforeText} -> ${after.codec || '?'} @ ${after.bitrate || '?'}), ${extras.join(', ')}`);
       if (bitrateMatched === false) {
         this.logFor(pending.libraryId)(`WARNING: "${pending.title}" was encoded at ${after.bitrate} but ${pending.requestedKbps}k was requested`);
       }
@@ -281,23 +366,38 @@ class Converter {
         title: pending.title,
         itemId,
         startedAt: pending.startedAt,
-        finishedAt: new Date().toISOString(),
+        finishedAt: finishedAt.toISOString(),
         requestedBitrate: `${pending.requestedKbps}k`,
         bitrateMatched,
         before,
         after,
       });
+      this.recordOutcome(itemId, 'converted', { beforeBytes: before && before.sizeBytes, afterBytes: after.sizeBytes });
     } else {
       // Not encoded after all: let the scan retry it (subject to the failure limit)
       this.scanCache.delete(ENCODED, itemId);
       this.failures.record(itemId, pending.title, pending.metadataKey);
+      this.recordOutcome(itemId, 'failed');
     }
-    this.pending.delete(itemId);
+  }
+
+  /**
+   * Judge a finished metadata embed. Like checkEncodeOutcome, it can be
+   * reached from both the cycle and task_finished; `resolving` makes the
+   * second caller skip it.
+   */
+  async checkEmbedOutcome(itemId, pending) {
+    pending.resolving = true;
+    try {
+      await this.resolveEmbedOutcome(itemId, pending);
+    } finally {
+      pending.resolving = false;
+    }
   }
 
   // ABS doesn't re-read tags after embedding, so rescan the item first and
   // then compare against ABS again.
-  async checkEmbedOutcome(itemId, pending) {
+  async resolveEmbedOutcome(itemId, pending) {
     let details;
     try {
       await this.client.scanItem(itemId);
@@ -322,14 +422,15 @@ class Converter {
         title: pending.title,
         itemId,
         startedAt: pending.startedAt,
-        finishedAt: new Date().toISOString(),
+        finishedAt: this.now().toISOString(),
         updatedFields: pending.differences,
       });
+      this.recordOutcome(itemId, 'embedded');
     } else {
       this.logFor(pending.libraryId)(`Metadata embed for "${pending.title}" did not apply, still differs in: ${remaining.join(', ')}`);
       this.failures.record(itemId, pending.title, pending.metadataKey, 'Metadata embed');
+      this.recordOutcome(itemId, 'failed');
     }
-    this.pending.delete(itemId);
   }
 
   writeConversionLog(entry) {
@@ -365,7 +466,7 @@ class Converter {
       libraryId,
       title: item.title,
       metadataKey: item.metadataKey,
-      startedAt: new Date().toISOString(),
+      startedAt: this.now().toISOString(),
       requestedKbps: kbps,
       before: media.summarizeAudioFiles(files),
       singleFile,
@@ -387,7 +488,7 @@ class Converter {
       libraryId,
       title: item.title,
       metadataKey: item.metadataKey,
-      startedAt: new Date().toISOString(),
+      startedAt: this.now().toISOString(),
       embed: true,
       differences,
     });
@@ -576,6 +677,11 @@ class Converter {
     }
     return { started: totalStarted, embedsStarted: totalEmbedsStarted };
   }
+}
+
+/** Fresh per-batch outcome tally; sizesComplete turns false if any conversion lacked sizes */
+function emptyBatch() {
+  return { converted: 0, embedded: 0, failed: 0, unknown: 0, beforeBytes: 0, afterBytes: 0, sizesComplete: true };
 }
 
 /**

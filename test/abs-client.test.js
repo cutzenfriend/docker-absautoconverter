@@ -88,6 +88,7 @@ test('getItemDetails reports the effective bitrate', async () => {
   const details = await new AbsClient({}, http).getItemDetails('li_1');
   assert.equal(details.files[0].bitrateKbps, 66);
   assert.equal(details.files[0].reportedKbps, 126);
+  assert.equal(details.files[0].sizeBytes, 8_250_000);
 });
 
 test('listLibraries returns id and name only', async () => {

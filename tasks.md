@@ -63,3 +63,17 @@
 - [x] `Converter.handleTaskFinished` with single-resolution guard + tests (immediate completion, overlap, failed task)
 - [x] `index.js` wiring, README, `LOG_PROGRESS` description
 - [x] lint + full test run
+
+## Embed completion, file sizes, batch summary
+
+- [x] `Converter.handleTaskFinished` resolves embeds too (was encode-only), with the same `resolving` guard + tests
+- [x] `sizeBytes` per file in `AbsClient.getItemDetails`, total in `summarizeAudioFiles` + tests
+- [x] Completion line shows before → after size and % change + tests
+- [x] Batch tally (`recordOutcome`) and "All work finished" summary when nothing is pending + tests
+- [x] "Next run" after every cycle and after a socket-triggered summary (`index.js`)
+- [x] `describeConfig`: say slots are encode-only, show `MAX_PENDING_EMBEDS` + test
+- [x] README
+- [x] lint + full test run + startup smoke test
+- [x] Linear ETA on encode progress lines (actual progress, not the milestone; date shown past midnight); none for embeds + tests
+- [x] `took …` on the completion line + tests; injectable clock (`now`) in `Converter`
+- [x] `formatClock` / `formatDuration` in `src/log.js` + `test/log.test.js`

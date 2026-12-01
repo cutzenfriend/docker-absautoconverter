@@ -83,6 +83,13 @@ test('SCAN_CACHE_PATH is read and described', () => {
   assert.ok(describeConfig(config).includes('SCAN_CACHE_PATH: /data/scan-cache.json'));
 });
 
+test('describeConfig shows that embeds have their own limit, separate from conversion slots', () => {
+  const { describeConfig } = require('../src/config');
+  const lines = describeConfig(loadConfig({ ...base, MAX_PENDING_EMBEDS: '4' }).config);
+  assert.ok(lines.some((l) => /^MAX_PARALLEL_CONVERSIONS: \d+ \(encodes only/.test(l)));
+  assert.ok(lines.includes('MAX_PENDING_EMBEDS: 4 (Audiobookshelf runs embeds one at a time)'));
+});
+
 test('LOG_PROGRESS defaults to on and can be disabled', () => {
   assert.equal(loadConfig(base).config.logProgress, true);
   assert.equal(loadConfig({ ...base, LOG_PROGRESS: 'false' }).config.logProgress, false);

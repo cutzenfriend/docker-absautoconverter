@@ -3,14 +3,48 @@
 const pad = (n) => String(n).padStart(2, '0');
 
 /**
- * Write a line to stdout prefixed with a local-time timestamp
- * (`YYYY-MM-DD HH:MM:SS`, honouring the container's TZ).
+ * Local-time timestamp `YYYY-MM-DD HH:MM:SS`, honouring the container's TZ.
+ * @param {Date} date
+ * @returns {string}
+ */
+function formatTimestamp(date) {
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+/**
+ * Local time of day `HH:MM`, with the date in front when `date` falls on a
+ * different day than `reference` (e.g. an ETA past midnight).
+ * @param {Date} date
+ * @param {Date} reference
+ * @returns {string}
+ */
+function formatClock(date, reference) {
+  const time = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  const sameDay = date.getFullYear() === reference.getFullYear()
+    && date.getMonth() === reference.getMonth()
+    && date.getDate() === reference.getDate();
+  return sameDay ? time : `${formatTimestamp(date).slice(0, 10)} ${time}`;
+}
+
+/**
+ * Short duration: `45s`, `4m 29s`, `1h 20m`.
+ * @param {number} ms
+ * @returns {string}
+ */
+function formatDuration(ms) {
+  const totalSeconds = Math.max(0, Math.round(ms / 1000));
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  const totalMinutes = Math.floor(totalSeconds / 60);
+  if (totalMinutes < 60) return `${totalMinutes}m ${totalSeconds % 60}s`;
+  return `${Math.floor(totalMinutes / 60)}h ${totalMinutes % 60}m`;
+}
+
+/**
+ * Write a line to stdout prefixed with a local-time timestamp.
  * @param {string} message
  */
 function log(message) {
-  const now = new Date();
-  const timestamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
-  console.log(`[${timestamp}] ${message}`);
+  console.log(`[${formatTimestamp(new Date())}] ${message}`);
 }
 
 const MAX_BODY_CHARS = 200;
@@ -50,4 +84,4 @@ function isClientError(error) {
   return typeof status === 'number' && status >= 400 && status < 500;
 }
 
-module.exports = { log, describeError, isClientError };
+module.exports = { log, formatTimestamp, formatClock, formatDuration, describeError, isClientError };
