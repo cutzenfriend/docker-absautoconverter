@@ -4,7 +4,7 @@ const fs = require('fs');
 const { PAGE_SIZE } = require('./abs-client');
 const { describeError, isClientError } = require('./log');
 const media = require('./media');
-const { ScanCache, SINGLE_FILE, SKIPPED_M4B } = require('./scan-cache');
+const { ScanCache, SINGLE_FILE, SKIPPED_M4B, ENCODED } = require('./scan-cache');
 
 /** Give up on determining an outcome after this many failed checks */
 const MAX_OUTCOME_CHECKS = 3;
@@ -34,7 +34,10 @@ class Converter {
     this.log = log;
     /** Encodes/embeds we started whose outcome is not known yet */
     this.pending = new Map();
-    /** Items found to need nothing (single-file) or skipped by DO_NOT_MERGE_M4B → updatedAt at that time */
+    /**
+     * Items found to need nothing (single-file) or skipped by DO_NOT_MERGE_M4B
+     * → updatedAt at that time; items this converter encoded → requested kbps
+     */
     this.scanCache = scanCache || new ScanCache({ path: null, fingerprint: '', log });
   }
 
@@ -149,6 +152,8 @@ class Converter {
         after,
       });
     } else {
+      // Not encoded after all: let the scan retry it (subject to the failure limit)
+      this.scanCache.delete(ENCODED, itemId);
       this.failures.record(itemId, pending.title, pending.metadataKey);
     }
     this.pending.delete(itemId);
@@ -205,6 +210,11 @@ class Converter {
   /**
    * Start an encode and track it. A 4xx rejection counts as a failed attempt;
    * network errors and 5xx don't (an ABS outage shouldn't block books).
+   *
+   * The book is recorded as encoded at `kbps` as soon as ABS accepts the job,
+   * not when the outcome is checked: pending outcomes live in memory, and a
+   * restart in between must not let a stale ABS bitrate trigger a re-encode.
+   * A failed outcome removes the record again.
    * @returns {Promise<boolean>} whether the encode was started
    */
   async startEncode(item, kbps, files, singleFile) {
@@ -223,6 +233,7 @@ class Converter {
       before: media.summarizeAudioFiles(files),
       singleFile,
     });
+    this.scanCache.set(ENCODED, item.id, kbps);
     return true;
   }
 
@@ -366,8 +377,8 @@ class Converter {
 
           const file = files[0];
           const codec = file.codec || 'unknown codec';
-          const sourceText = file.bitrateKbps ? `${file.bitrateKbps}k` : 'unknown';
-          const decision = media.singleFileDecision(config, file);
+          const sourceText = describeSourceBitrate(file);
+          const decision = media.singleFileDecision(config, file, this.scanCache.get(ENCODED, item.id));
 
           if (decision.convert) {
             if (slots <= 0) continue; // no free slot, pick it up next cycle
@@ -399,6 +410,7 @@ class Converter {
           }
 
           const reasons = [];
+          if (decision.alreadyEncoded) reasons.push(`already encoded at ${this.scanCache.get(ENCODED, item.id)}k by this converter`);
           if (config.convertNonM4b && decision.isM4b) reasons.push('already m4b');
           if (config.convertSingleFiles && decision.targetKbps) {
             reasons.push(file.bitrateKbps ? `within target ${decision.targetKbps}k (+10% tolerance)` : 'bitrate unknown');
@@ -423,4 +435,19 @@ class Converter {
   }
 }
 
-module.exports = { Converter, MAX_OUTCOME_CHECKS };
+/**
+ * Source bitrate for log lines, noting when Audiobookshelf's stored value
+ * disagrees with the size-based figure by more than 10%.
+ * @param {{ bitrateKbps: number | null, reportedKbps?: number | null }} file
+ * @returns {string}
+ */
+function describeSourceBitrate(file) {
+  if (!file.bitrateKbps) return 'unknown';
+  const { bitrateKbps, reportedKbps } = file;
+  if (reportedKbps && reportedKbps > bitrateKbps * media.SINGLE_FILE_TOLERANCE) {
+    return `${bitrateKbps}k (Audiobookshelf reports ${reportedKbps}k)`;
+  }
+  return `${bitrateKbps}k`;
+}
+
+module.exports = { Converter, MAX_OUTCOME_CHECKS, describeSourceBitrate };

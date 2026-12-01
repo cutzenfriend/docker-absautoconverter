@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const axios = require('axios');
-const { AbsClient, tracksFilter, metadataKey } = require('../src/abs-client');
+const { AbsClient, tracksFilter, metadataKey, fileBitrateKbps } = require('../src/abs-client');
 
 /** axios instance whose adapter records requests instead of sending them */
 function recordingHttp(responseData = {}) {
@@ -58,4 +58,34 @@ test('getTasks splits encode and embed work', async () => {
   assert.equal(tasks.activeCount, 1);
   assert.deepEqual([...tasks.activeItemIds], ['a']);
   assert.deepEqual([...tasks.embedBusyItemIds].sort(), ['c', 'd']);
+});
+
+test('fileBitrateKbps corrects a stale Audiobookshelf bitRate from size and duration', () => {
+  // Real case: ABS said 126k for a file ffprobe measured at 64.8k (165,681,358 bytes, 19,990.9 s)
+  assert.deepEqual(
+    fileBitrateKbps({ bitRate: 126000, duration: 19990.918, metadata: { size: 165681358 } }),
+    { bitrateKbps: 66, reportedKbps: 126 },
+  );
+  // Accurate ABS value wins: the size-based average includes cover/container overhead
+  assert.deepEqual(
+    fileBitrateKbps({ bitRate: 64000, duration: 3600, metadata: { size: 30_000_000 } }),
+    { bitrateKbps: 64, reportedKbps: 64 },
+  );
+  // Either source alone, or neither
+  assert.deepEqual(fileBitrateKbps({ bitRate: 128000 }), { bitrateKbps: 128, reportedKbps: 128 });
+  assert.deepEqual(fileBitrateKbps({ duration: 100, metadata: { size: 800_000 } }), { bitrateKbps: 64, reportedKbps: null });
+  assert.deepEqual(fileBitrateKbps({ duration: 0, metadata: { size: 1 } }), { bitrateKbps: null, reportedKbps: null });
+});
+
+test('getItemDetails reports the effective bitrate', async () => {
+  const { http } = recordingHttp({
+    updatedAt: 7,
+    media: {
+      metadata: { title: 'A' },
+      audioFiles: [{ codec: 'aac', bitRate: 126000, duration: 1000, channels: 2, metadata: { path: '/lib/A/a.m4b', size: 8_250_000 } }],
+    },
+  });
+  const details = await new AbsClient({}, http).getItemDetails('li_1');
+  assert.equal(details.files[0].bitrateKbps, 66);
+  assert.equal(details.files[0].reportedKbps, 126);
 });

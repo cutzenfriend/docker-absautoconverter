@@ -20,6 +20,28 @@ function metadataKey(metadata) {
 }
 
 /**
+ * Effective bitrate of an Audiobookshelf audio file, in kbps.
+ *
+ * ABS's stored `bitRate` can be stale: it has reported 126k for files already
+ * re-encoded to 64k, which made the single-file scan re-encode them every
+ * cycle. The file's average rate (size × 8 / duration) includes cover art and
+ * container overhead, so it is never below the real audio bitrate; taking the
+ * lower of the two only ever corrects an over-report.
+ * @param {{ bitRate?: number, duration?: number, metadata?: { size?: number } }} f ABS audioFile
+ * @returns {{ bitrateKbps: number | null, reportedKbps: number | null }}
+ */
+function fileBitrateKbps(f) {
+  const reported = f.bitRate > 0 ? f.bitRate / 1000 : null;
+  const size = f.metadata && f.metadata.size;
+  const averaged = size > 0 && f.duration > 0 ? (size * 8) / f.duration / 1000 : null;
+  const known = [reported, averaged].filter((v) => v != null);
+  return {
+    bitrateKbps: known.length > 0 ? Math.round(Math.min(...known)) : null,
+    reportedKbps: reported != null ? Math.round(reported) : null,
+  };
+}
+
+/**
  * Thin wrapper around the Audiobookshelf HTTP API. Every request uses Bearer
  * auth from a single axios instance with a timeout, so the token never
  * appears in a URL.
@@ -94,7 +116,7 @@ class AbsClient {
       files: audioFiles.map((f) => ({
         path: (f.metadata && (f.metadata.path || f.metadata.filename)) || null,
         codec: f.codec || null,
-        bitrateKbps: f.bitRate ? Math.round(f.bitRate / 1000) : null,
+        ...fileBitrateKbps(f),
         channels: f.channels || null,
         metaTags: f.metaTags || {},
       })),
@@ -124,4 +146,4 @@ class AbsClient {
   }
 }
 
-module.exports = { AbsClient, PAGE_SIZE, metadataKey, tracksFilter };
+module.exports = { AbsClient, PAGE_SIZE, metadataKey, tracksFilter, fileBitrateKbps };

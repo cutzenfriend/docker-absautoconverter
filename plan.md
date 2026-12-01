@@ -75,3 +75,29 @@ a restart partway through means the tail of the library is rarely checked.
 change, and every skip compares against it, so a persisted entry is exactly as
 safe as the in-memory one. The only new staleness source is a config change
 across restarts, which the fingerprint covers.
+
+## Re-encode loop on stale Audiobookshelf bitrates
+
+**Problem.** The single-file scan decides "above target" from Audiobookshelf's
+stored `audioFiles[].bitRate`. On pihole1 ABS reported 126k for books this
+converter had already encoded to 64k on 2026-11-14 (verified with ffprobe:
+64.8k audio stream, file size matching the 64k restic copy). After every
+successful encode the converter deletes the book's scan-cache entry so it is
+re-checked; the stale 126k then triggers another 64k→64k encode. With a
+6-hourly cron those books were re-encoded every cycle, losing a generation of
+AAC quality each time, and never reached the cache because they always
+looked like they needed work.
+
+**Fix (two independent layers).**
+
+| Piece | Change |
+|-------|--------|
+| `src/abs-client.js` | New `fileBitrateKbps()`: effective bitrate = lower of ABS's `bitRate` and the file's average rate from `metadata.size × 8 / duration`. The average includes cover art and container overhead, so it is never below the real audio rate and can only correct an over-report. `reportedKbps` is kept for logging |
+| `src/scan-cache.js` | New `encoded` namespace: `itemId → kbps` this converter encoded the book at. Survives settings-fingerprint changes (each entry carries its own kbps, so it stays valid) |
+| `src/media.js` | `singleFileDecision(config, file, encodedKbps)`: a book already encoded at or below target (+10%) is never converted again, whatever ABS reports |
+| `src/converter.js` | Record `encoded` when an encode starts (so a restart that drops the in-memory pending outcome still can't loop); remove it when the outcome check says the encode failed, so failures stay retryable. Logs show `66k (ABS reports 126k)` when the two disagree |
+| Tests | abs-client effective bitrate, media decision, scan-cache persistence across fingerprint change, converter loop regression + failed-encode retry |
+
+**Known limit.** If the container stops while an encode is running and that
+encode then fails, the `encoded` entry remains and the book is not retried.
+Remove its id from `encoded` in the scan cache file to retry it.
