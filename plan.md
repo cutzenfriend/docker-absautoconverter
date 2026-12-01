@@ -159,3 +159,17 @@ counted and the book is re-encoded (up to `MAX_CONVERSION_FAILURES`).
 `checkEncodeOutcome` now calls `POST /api/items/:id/scan` first; ABS
 re-probes audio files whose mtime/size changed (`BookScanner` →
 `AudioFileScanner.executeMediaFileScans`). A rescan error is ignored.
+
+## Four log lines per book
+
+**Request.** One line when a book starts, one at 33%, one at 66%, one when it
+is done, instead of a line every 10% and a completion line one cron cycle
+(6 h) later.
+
+| Piece | Change |
+|-------|--------|
+| `src/converter.js` | `PROGRESS_MILESTONES = [33, 66]` replaces the 10% step; one update that jumps past both logs once |
+| `src/progress-feed.js` | Forwards ABS's `task_finished` (sent after the m4b is in place) via a new `onFinished` callback |
+| `Converter.handleTaskFinished()` | Resolves the encode outcome immediately (rescan, judge, "Conversion completed", conversion log, cache flush). Logs ABS's error text when the task failed. Embeds and unknown items are left to the cycle |
+| Race | `pending.resolving` is set before the first await of `checkEncodeOutcome`; `processPending` skips items that are resolving or were resolved since its snapshot, so a completion is logged exactly once |
+| `index.js` | Wires `onFinished`, ignored during shutdown |

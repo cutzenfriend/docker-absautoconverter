@@ -34,7 +34,19 @@ scanCache.load();
 const converter = new Converter({ config, client: new AbsClient(config), failures, scanCache, log });
 
 const progressFeed = config.logProgress
-  ? new ProgressFeed({ domain: config.domain, token: config.token, log, onProgress: (itemId, pct) => converter.reportProgress(itemId, pct) })
+  ? new ProgressFeed({
+    domain: config.domain,
+    token: config.token,
+    log,
+    onProgress: (itemId, pct) => converter.reportProgress(itemId, pct),
+    // Resolve a finished encode right away so its completion line isn't
+    // deferred to the next cron cycle
+    onFinished: (itemId, finishedTask) => {
+      if (shuttingDown) return;
+      converter.handleTaskFinished(itemId, finishedTask)
+        .catch((error) => log(`Error checking finished task for item ${itemId}: ${describeError(error)}`));
+    },
+  })
   : null;
 if (progressFeed) progressFeed.start();
 
