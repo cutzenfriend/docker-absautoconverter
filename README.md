@@ -54,7 +54,7 @@ The API token must belong to an Audiobookshelf **admin** user. It is sent only i
 | `EMBED_METADATA` | `false` | Quick-embed Audiobookshelf metadata into single-file books whose tags differ |
 | `DO_NOT_MERGE_M4B` | `false` | Skip multi-file books that contain any `.m4b` part |
 | `HTTP_TIMEOUT_MS` | `30000` | Timeout for every Audiobookshelf API request |
-| `LOG_PROGRESS` | `true` | Log live encode/embed progress (every 10%) from Audiobookshelf's Socket.IO feed. Needs an admin user's API key |
+| `LOG_PROGRESS` | `true` | Log live progress (33% and 66%) and report completions as soon as they happen, via Audiobookshelf's Socket.IO feed. Needs an admin user's API key |
 | `SINGLE_FILE_CHECK_BUDGET` | `500` | Maximum single-file books inspected per cycle. Set it above your library size to check everything in one cycle |
 | `MAX_PENDING_EMBEDS` | `10` | Maximum metadata embeds waiting in Audiobookshelf's queue at once |
 | `HEALTH_MAX_CYCLE_MINUTES` | `180` | The health check fails if one cycle runs longer than this |
@@ -117,13 +117,18 @@ Log lines about a library are prefixed with its name and the first 8 characters 
 
 ## Progress
 
-Audiobookshelf doesn't include progress in its task list. It pushes `task_progress` events over Socket.IO to admin users. With `LOG_PROGRESS=true` (the default), the converter keeps that connection open and logs each book it started every 10%:
+Audiobookshelf doesn't include progress in its task list. It pushes `task_progress` and `task_finished` events over Socket.IO to admin users. With `LOG_PROGRESS=true` (the default), the converter keeps that connection open and logs four lines for each book it starts:
 
 ```
-[Audiobooks ed02e785] Encoding: Dracula ███████░░░ 70%
+[Audiobooks ed02e785] Starting single-file conversion: Dracula (aac @ 126k -> m4b @ 64k)
+[Audiobooks ed02e785] Encoding: Dracula ███░░░░░░░ 33%
+[Audiobooks ed02e785] Encoding: Dracula ███████░░░ 66%
+[Audiobooks ed02e785] Conversion completed: Dracula (1 file(s), aac @ 126k -> aac @ 64k)
 ```
 
-Container logs aren't a terminal, so this is a new line per step, not a bar redrawn in place. If the API key's user isn't an admin, the socket login is rejected: a warning is logged once, and progress is turned off while conversions carry on. Connection drops are logged once and retried in the background. A `DOMAIN` with a sub-path (`https://host/audiobookshelf`) connects to `/audiobookshelf/socket.io`.
+The completion line is written as soon as Audiobookshelf reports the task finished, along with the `CONVERSION_LOG_PATH` entry, instead of on the next cycle. If Audiobookshelf reports the task as failed, its reason is logged and the failure counts as usual. With `LOG_PROGRESS=false`, there are no progress lines and completions are reported on the next cycle.
+
+Container logs aren't a terminal, so each step is a new line, not a bar redrawn in place. If the API key's user isn't an admin, the socket login is rejected: a warning is logged once, and progress is turned off while conversions carry on. Connection drops are logged once and retried in the background. A `DOMAIN` with a sub-path (`https://host/audiobookshelf`) connects to `/audiobookshelf/socket.io`.
 
 ## Health check
 

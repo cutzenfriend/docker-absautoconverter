@@ -11,7 +11,11 @@ const MAX_OUTCOME_CHECKS = 3;
 /** Characters of a library ID shown in log labels */
 const LIBRARY_ID_CHARS = 8;
 /** Progress is logged each time a book crosses a multiple of this (percent) */
-const PROGRESS_STEP = 10;
+/**
+ * Progress percentages logged between "Starting" and the completion line, so
+ * each book gets four lines: start, 33%, 66%, done.
+ */
+const PROGRESS_MILESTONES = [33, 66];
 const BAR_CELLS = 10;
 
 /**
@@ -148,18 +152,41 @@ class Converter {
 
   /**
    * Live progress from Audiobookshelf (task_progress). Only books this
-   * converter started are reported, once per PROGRESS_STEP crossed.
+   * converter started are reported, once per PROGRESS_MILESTONES entry crossed.
    * @param {string} itemId
    * @param {number} progress 0-100
    */
   reportProgress(itemId, progress) {
     const pending = this.pending.get(itemId);
     if (!pending || typeof progress !== 'number' || !Number.isFinite(progress)) return;
-    const step = Math.min(100, Math.floor(progress / PROGRESS_STEP) * PROGRESS_STEP);
+    // Highest milestone reached; updates jump, so a single update can pass several
+    const step = PROGRESS_MILESTONES.filter((m) => progress >= m).pop() || 0;
     if (step <= (pending.progressStep || 0)) return;
     pending.progressStep = step;
     const what = pending.embed ? 'Embedding metadata' : 'Encoding';
     this.logFor(pending.libraryId)(`${what}: ${pending.title} ${progressBar(step)}`);
+  }
+
+  /**
+   * Audiobookshelf reported a task finished (task_finished socket event).
+   * For an encode this converter started, check the outcome now, so the
+   * completion line and conversion log entry appear when the book is done
+   * instead of on the next cron cycle (and can't be lost to a restart in
+   * between). Anything else is left to the next cycle.
+   * @param {string} itemId
+   * @param {{ isFailed?: boolean, error?: string | null }} [task] the task as ABS sent it
+   */
+  async handleTaskFinished(itemId, task = {}) {
+    const pending = this.pending.get(itemId);
+    if (!pending || pending.embed || pending.resolving) return;
+    if (task.isFailed) {
+      this.logFor(pending.libraryId)(`Audiobookshelf reported the encode of "${pending.title}" as failed${task.error ? `: ${task.error}` : ''}`);
+    }
+    try {
+      await this.checkEncodeOutcome(itemId, pending);
+    } finally {
+      this.scanCache.flush();
+    }
   }
 
   /** True if the item has a running/queued task or an unresolved outcome. */
@@ -186,6 +213,8 @@ class Converter {
         continue;
       }
       if (tasks.activeItemIds.has(itemId)) continue; // still running
+      // Resolved or being checked via task_finished since the snapshot was taken
+      if (this.pending.get(itemId) !== pending || pending.resolving) continue;
       await this.checkEncodeOutcome(itemId, pending);
     }
   }
@@ -201,6 +230,18 @@ class Converter {
    * library root); the check then uses whatever ABS has.
    */
   async checkEncodeOutcome(itemId, pending) {
+    // Two callers (the cycle and task_finished) can reach this; the flag is
+    // set before the first await, so the second caller always sees it
+    pending.resolving = true;
+    try {
+      await this.resolveEncodeOutcome(itemId, pending);
+    } finally {
+      pending.resolving = false;
+    }
+  }
+
+  /** Body of checkEncodeOutcome. */
+  async resolveEncodeOutcome(itemId, pending) {
     try {
       await this.client.scanItem(itemId);
     } catch {

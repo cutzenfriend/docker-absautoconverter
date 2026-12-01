@@ -55,3 +55,11 @@
 - [x] Land PR #3 (merged into `persistent-scan-cache` by mistake) on `main`
 - [x] `checkEncodeOutcome` rescans the item first; rescan errors ignored + test
 - [x] README note
+
+## Four log lines per book
+
+- [x] 33/66 milestones in `reportProgress` + test
+- [x] `task_finished` forwarding in `ProgressFeed` + test
+- [x] `Converter.handleTaskFinished` with single-resolution guard + tests (immediate completion, overlap, failed task)
+- [x] `index.js` wiring, README, `LOG_PROGRESS` description
+- [x] lint + full test run

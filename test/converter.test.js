@@ -306,16 +306,17 @@ test('single-file summaries are reported per library', async () => {
   assert.match(text, /\[Two L2\] Single-file scan: checked 1 book/);
 });
 
-test('progress is logged once per 10% step, only for books this converter started', async () => {
-  const { converter, logs } = setup({ multi: [item('a')], details: { a: mp3s(2) } });
+test('progress is logged at 33% and 66% only, for books this converter started', async () => {
+  const { converter, logs } = setup({ multi: [item('a'), item('b')], details: { a: mp3s(2), b: mp3s(2) } });
   await converter.runCycle();
-  for (const p of [3, 9.9, 12, 15, 47, 47.5, 100, 100]) converter.reportProgress('a', p);
+  for (const p of [3, 32.9, 33, 40, 65, 70, 99, 100]) converter.reportProgress('a', p);
+  converter.reportProgress('b', 80); // one jump past both milestones logs once
   converter.reportProgress('someone-elses-item', 50);
   const lines = logs.filter((l) => /Encoding: /.test(l));
   assert.deepEqual(lines, [
-    '[Audiobooks lib] Encoding: Book a █░░░░░░░░░ 10%',
-    '[Audiobooks lib] Encoding: Book a ████░░░░░░ 40%',
-    '[Audiobooks lib] Encoding: Book a ██████████ 100%',
+    '[Audiobooks lib] Encoding: Book a ███░░░░░░░ 33%',
+    '[Audiobooks lib] Encoding: Book a ███████░░░ 66%',
+    '[Audiobooks lib] Encoding: Book b ███████░░░ 66%',
   ]);
   assert.equal(progressBar(70), '███████░░░ 70%');
 });
@@ -342,4 +343,55 @@ test('the encode outcome check rescans the item first, and survives a rescan err
   await second.converter.runCycle();
   assert.equal(second.converter.pending.has('m'), false);
   assert.equal(second.failures.entries.has('m'), false);
+});
+
+// ABS has replaced the file: one 64k m4b
+const encodedDetails = () => ({ updatedAt: 2, metadata: {}, files: [{ path: '/x/a.m4b', codec: 'aac', bitrateKbps: 64, metaTags: {} }] });
+
+test('task_finished logs the completion right away, four lines per book in total', async () => {
+  const { converter, client, logs } = setup({ single: [item('s')], details: { s: staleSingle(1) } }, capConfig);
+  await converter.runCycle();
+  converter.reportProgress('s', 40);
+  converter.reportProgress('s', 90);
+  client.getItemDetails = async () => encodedDetails();
+  await converter.handleTaskFinished('s', { action: 'encode-m4b', isFinished: true });
+
+  const bookLines = logs.filter((l) => /Book s/.test(l) && !/Single-file scan|Conversion cycle/.test(l));
+  assert.equal(bookLines.length, 4);
+  assert.match(bookLines[0], /Starting single-file conversion: Book s/);
+  assert.match(bookLines[1], /Encoding: Book s .* 33%/);
+  assert.match(bookLines[2], /Encoding: Book s .* 66%/);
+  assert.match(bookLines[3], /Conversion completed: Book s/);
+  assert.equal(converter.pending.has('s'), false);
+
+  // The next cycle doesn't report it again
+  client.listItems = async () => [];
+  await converter.runCycle();
+  assert.equal(logs.filter((l) => /Conversion completed/.test(l)).length, 1);
+});
+
+test('a cycle overlapping task_finished checks the outcome once', async () => {
+  const { converter, client, logs } = setup({ multi: [item('a')], details: { a: mp3s(2) } });
+  await converter.runCycle();
+  client.listItems = async () => [];
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  client.getItemDetails = async () => { await gate; return encodedDetails(); };
+  const fromSocket = converter.handleTaskFinished('a', {});
+  const fromCycle = converter.runCycle();
+  release();
+  await Promise.all([fromSocket, fromCycle]);
+  assert.equal(logs.filter((l) => /Conversion completed/.test(l)).length, 1);
+});
+
+test('task_finished ignores unknown items and embeds; a failed task is reported', async () => {
+  const { converter, client, failures, logs } = setup({ multi: [item('a')], details: { a: mp3s(2) } });
+  await converter.handleTaskFinished('nobody', {});
+  await converter.runCycle();
+  // ABS failed: the item still has its original two files
+  await converter.handleTaskFinished('a', { isFailed: true, error: 'Failed to move m4b file' });
+  assert.match(logs.join('\n'), /reported the encode of "Book a" as failed: Failed to move m4b file/);
+  assert.equal(failures.entries.get('a').count, 1);
+  assert.equal(converter.pending.has('a'), false);
+  assert.equal(client.calls.encode.length, 1);
 });

@@ -22,14 +22,18 @@ class ProgressFeed {
    *   token: string,
    *   log: (msg: string) => void,
    *   onProgress: (itemId: string, progress: number) => void,
+   *   onFinished?: (itemId: string, task: object) => void,
    *   io?: Function,
-   * }} options `io` is socket.io-client's `io`, injectable for tests
+   * }} options `onFinished` gets ABS's `task_finished` events (task JSON with
+   *   `action`, `data.libraryItemId`, `isFailed`, `error`); `io` is
+   *   socket.io-client's `io`, injectable for tests
    */
-  constructor({ domain, token, log, onProgress, io }) {
+  constructor({ domain, token, log, onProgress, onFinished, io }) {
     this.domain = domain;
     this.token = token;
     this.log = log;
     this.onProgress = onProgress;
+    this.onFinished = onFinished || (() => {});
     this.io = io || require('socket.io-client').io;
     this.socket = null;
     /** True while an outage has already been logged, so retries stay quiet */
@@ -90,6 +94,12 @@ class ProgressFeed {
       if (!data || typeof data.libraryItemId !== 'string') return;
       const progress = Number(data.progress);
       if (Number.isFinite(progress)) this.onProgress(data.libraryItemId, progress);
+    });
+
+    // Sent to every socket when any ABS task ends, after an encode's m4b is in place
+    socket.on('task_finished', (task) => {
+      const itemId = task && task.data && task.data.libraryItemId;
+      if (typeof itemId === 'string') this.onFinished(itemId, task);
     });
   }
 

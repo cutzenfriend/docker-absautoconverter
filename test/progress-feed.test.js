@@ -26,10 +26,13 @@ function fakeIo() {
 function make(domain = 'http://audiobookshelf:13378') {
   const logs = [];
   const progress = [];
+  const finished = [];
   const { io, created } = fakeIo();
-  const feed = new ProgressFeed({ domain, token: 'tok', log: (m) => logs.push(m), onProgress: (id, p) => progress.push([id, p]), io });
+  const feed = new ProgressFeed({
+    domain, token: 'tok', log: (m) => logs.push(m), onProgress: (id, p) => progress.push([id, p]), onFinished: (id, task) => finished.push([id, task.action]), io,
+  });
   feed.start();
-  return { feed, socket: created[0].socket, created, logs, progress };
+  return { feed, socket: created[0].socket, created, logs, progress, finished };
 }
 
 test('authenticates on connect and forwards task_progress', () => {
@@ -70,4 +73,12 @@ test('connection errors are logged once per outage', () => {
   assert.equal(logs.filter((l) => /connection lost/.test(l)).length, 1);
   socket.fire('init');
   assert.equal(logs.filter((l) => /connected to/.test(l)).length, 2);
+});
+
+test('forwards task_finished with its item id', () => {
+  const { socket, finished } = make();
+  socket.fire('task_finished', { action: 'encode-m4b', data: { libraryItemId: 'li1' } });
+  socket.fire('task_finished', { action: 'scan', data: {} });
+  socket.fire('task_finished', null);
+  assert.deepEqual(finished, [['li1', 'encode-m4b']]);
 });
