@@ -66,3 +66,22 @@ test('summarizeAudioFiles', () => {
     { fileCount: 2, path: '/lib/A', codec: 'mp3', bitrate: '192k', channels: 2 },
   );
 });
+
+test('singleFileDecision never re-encodes a book this converter already encoded at target', () => {
+  const cap = cfg({ bitrateCapKbps: 64, convertSingleFiles: true, convertNonM4b: true });
+  const staleAbs = { path: '/a/b.m4b', bitrateKbps: 126 };
+  assert.equal(media.singleFileDecision(cap, staleAbs).convert, true);
+  const guarded = media.singleFileDecision(cap, staleAbs, 64);
+  assert.equal(guarded.convert, false);
+  assert.equal(guarded.alreadyEncoded, true);
+  // Encoded at a higher bitrate than today's target (cap was lowered): re-encode is legitimate
+  assert.equal(media.singleFileDecision(cfg({ bitrateCapKbps: 48, convertSingleFiles: true }), staleAbs, 64).convert, true);
+});
+
+test('alreadyEncoded', () => {
+  assert.equal(media.alreadyEncoded(64, undefined), false);
+  assert.equal(media.alreadyEncoded(64, 70), true); // within 10%
+  assert.equal(media.alreadyEncoded(64, 71), false);
+  assert.equal(media.alreadyEncoded(null, 128), true); // CONVERT_NON_M4B only: any earlier encode counts
+  assert.equal(media.alreadyEncoded(64, '64'), false); // malformed entry is ignored
+});

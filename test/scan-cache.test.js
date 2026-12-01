@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { ScanCache, scanFingerprint, SINGLE_FILE, SKIPPED_M4B } = require('../src/scan-cache');
+const { ScanCache, scanFingerprint, SINGLE_FILE, SKIPPED_M4B, ENCODED } = require('../src/scan-cache');
 
 const tmpFile = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'abs-scan-')), 'scan-cache.json');
 const make = (file, fingerprint = 'f1', logs = []) => new ScanCache({ path: file, fingerprint, log: (m) => logs.push(m) });
@@ -89,4 +89,29 @@ test('fingerprint changes with settings that affect skip decisions only', () => 
   assert.equal(scanFingerprint(base), scanFingerprint({ ...base, maxParallelConversions: 2 }));
   assert.notEqual(scanFingerprint(base), scanFingerprint({ ...base, bitrateCapKbps: 48 }));
   assert.notEqual(scanFingerprint(base), scanFingerprint({ ...base, embedMetadata: false }));
+});
+
+test('encoded entries survive a settings change, the rest does not', () => {
+  const file = tmpFile();
+  const cache = make(file, 'old');
+  cache.set(SINGLE_FILE, 'a', 1);
+  cache.set(ENCODED, 'b', 64);
+  cache.flush();
+  const reloaded = make(file, 'new');
+  reloaded.load();
+  assert.equal(reloaded.get(SINGLE_FILE, 'a'), undefined);
+  assert.equal(reloaded.get(ENCODED, 'b'), 64);
+  reloaded.flush();
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(saved.fingerprint, 'new');
+  assert.deepEqual(saved.encoded, { b: 64 });
+});
+
+test('files from before the encoded namespace load cleanly', () => {
+  const file = tmpFile();
+  fs.writeFileSync(file, JSON.stringify({ version: 1, fingerprint: 'f1', singleFile: { a: 1 }, skippedM4b: {} }));
+  const cache = make(file);
+  cache.load();
+  assert.equal(cache.get(SINGLE_FILE, 'a'), 1);
+  assert.equal(cache.get(ENCODED, 'a'), undefined);
 });

@@ -2,10 +2,10 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { Converter } = require('../src/converter');
+const { Converter, describeSourceBitrate } = require('../src/converter');
 const { FailureTracker } = require('../src/failures');
 const { PAGE_SIZE } = require('../src/abs-client');
-const { ScanCache, SINGLE_FILE, SKIPPED_M4B } = require('../src/scan-cache');
+const { ScanCache, SINGLE_FILE, SKIPPED_M4B, ENCODED } = require('../src/scan-cache');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -202,4 +202,64 @@ test('a completed conversion forgets the cached single-file entry', async () => 
   converter.client.getItemDetails = async () => ({ updatedAt: 2, metadata: {}, files: [{ path: '/x/a.m4b', codec: 'aac', bitrateKbps: 64, metaTags: {} }] });
   await converter.runCycle();
   assert.equal(converter.scanCache.get(SINGLE_FILE, 'a'), undefined);
+});
+
+// Regression: ABS kept reporting 126k for books already encoded to 64k, so
+// they were re-encoded 64k→64k every cycle.
+const staleSingle = (updatedAt) => ({
+  updatedAt, metadata: {}, files: [{ path: '/x/a.m4b', codec: 'aac', bitrateKbps: 126, reportedKbps: 126, metaTags: {} }],
+});
+const capConfig = { convertSingleFiles: true, convertNonM4b: true, bitrateCapKbps: 64 };
+
+test('a book is not re-encoded when Audiobookshelf keeps reporting a stale bitrate', async () => {
+  const { converter, client, logs } = setup({ single: [item('s')], details: { s: staleSingle(1) } }, capConfig);
+  await converter.runCycle();
+  assert.deepEqual(client.calls.encode, [{ id: 's', kbps: 64, codec: null }]);
+  assert.equal(converter.scanCache.get(ENCODED, 's'), 64);
+
+  // Outcome check succeeds on a size-corrected file, then ABS reverts to the stale figure
+  client.getItemDetails = async () => ({ updatedAt: 2, metadata: {}, files: [{ path: '/x/a.m4b', codec: 'aac', bitrateKbps: 65, metaTags: {} }] });
+  await converter.runCycle();
+  client.getItemDetails = async () => staleSingle(3);
+  client.listItems = async (libraryId, kind) => (kind === 'single' ? [{ ...item('s'), updatedAt: 3 }] : []);
+  await converter.runCycle();
+  await converter.runCycle();
+
+  assert.equal(client.calls.encode.length, 1);
+  assert.match(logs.join('\n'), /already encoded at 64k by this converter/);
+});
+
+test('the encoded record survives a restart that loses the pending outcome', async () => {
+  const opts = { path: cacheFile(), fingerprint: 'f1' };
+  const first = setup({ single: [item('s')], details: { s: staleSingle(1) } }, capConfig, opts);
+  await first.converter.runCycle();
+  assert.equal(first.client.calls.encode.length, 1);
+
+  // Container restarts before the outcome is checked; ABS still says 126k
+  const second = setup({ single: [{ ...item('s'), updatedAt: 2 }], details: { s: staleSingle(2) } }, capConfig, opts);
+  await second.converter.runCycle();
+  assert.equal(second.client.calls.encode.length, 0);
+});
+
+test('a failed encode clears the record so the book is retried', async () => {
+  const { converter, client, failures } = setup({ single: [item('s')], details: { s: staleSingle(1) } }, capConfig);
+  await converter.runCycle();
+  assert.equal(converter.scanCache.get(ENCODED, 's'), 64);
+
+  // Task finished but the file is untouched (encode failed in ABS). The
+  // outcome check drops the record, so the same cycle's scan retries it.
+  const deleted = [];
+  const originalDelete = converter.scanCache.delete.bind(converter.scanCache);
+  converter.scanCache.delete = (ns, id) => { deleted.push([ns, id]); originalDelete(ns, id); };
+  await converter.runCycle();
+  assert.deepEqual(deleted, [[ENCODED, 's']]);
+  assert.equal(failures.entries.get('s').count, 1);
+  assert.equal(client.calls.encode.length, 2);
+  assert.equal(converter.scanCache.get(ENCODED, 's'), 64); // re-recorded by the retry
+});
+
+test('describeSourceBitrate flags a disagreeing Audiobookshelf value', () => {
+  assert.equal(describeSourceBitrate({ bitrateKbps: 66, reportedKbps: 126 }), '66k (Audiobookshelf reports 126k)');
+  assert.equal(describeSourceBitrate({ bitrateKbps: 64, reportedKbps: 66 }), '64k');
+  assert.equal(describeSourceBitrate({ bitrateKbps: null, reportedKbps: null }), 'unknown');
 });

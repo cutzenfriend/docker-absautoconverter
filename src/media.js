@@ -75,18 +75,34 @@ function singleFileBitrate(config, sourceKbps) {
 }
 
 /**
+ * True if this converter already encoded the book at or below the current
+ * target (+10%), so encoding it again could only lose quality. With no
+ * bitrate target (CONVERT_NON_M4B only), any earlier encode counts.
+ * @param {number | null} targetKbps
+ * @param {number | null | undefined} encodedKbps kbps recorded when we encoded it
+ */
+function alreadyEncoded(targetKbps, encodedKbps) {
+  if (typeof encodedKbps !== 'number' || encodedKbps <= 0) return false;
+  return !targetKbps || encodedKbps <= targetKbps * SINGLE_FILE_TOLERANCE;
+}
+
+/**
  * Decide what to do with a single-file book.
+ * A book this converter already encoded at or below target is never
+ * converted again, whatever bitrate Audiobookshelf reports for it.
  * @param {object} config
  * @param {{ path: string | null, bitrateKbps: number | null }} file
- * @returns {{ convert: boolean, isM4b: boolean, targetKbps: number | null }}
+ * @param {number | null} [encodedKbps] kbps recorded when this converter encoded the book
+ * @returns {{ convert: boolean, isM4b: boolean, targetKbps: number | null, alreadyEncoded: boolean }}
  */
-function singleFileDecision(config, file) {
+function singleFileDecision(config, file, encodedKbps = null) {
   const targetKbps = singleFileTargetKbps(config);
   const sourceKbps = file.bitrateKbps || 0;
   const isM4b = isM4bPath(file.path);
+  const done = alreadyEncoded(targetKbps, encodedKbps);
   const wantsFormat = config.convertNonM4b && !isM4b;
   const wantsBitrate = !!(config.convertSingleFiles && targetKbps && sourceKbps > targetKbps * SINGLE_FILE_TOLERANCE);
-  return { convert: wantsFormat || wantsBitrate, isM4b, targetKbps };
+  return { convert: !done && (wantsFormat || wantsBitrate), isM4b, targetKbps, alreadyEncoded: done };
 }
 
 // Mirrors getFFMetadataObject() in Audiobookshelf: the tags ABS writes when
@@ -170,6 +186,7 @@ module.exports = {
   singleFileTargetKbps,
   multiFileBitrate,
   singleFileBitrate,
+  alreadyEncoded,
   singleFileDecision,
   getMetadataDifferences,
   evaluateEncodeOutcome,

@@ -27,3 +27,12 @@
 - [x] README, quadlet, compose
 - [x] Verify: `npm run lint`, `npm test`
 - [x] Branch, push, open PR
+
+## Re-encode loop fix
+
+- [x] `fileBitrateKbps()` in `src/abs-client.js` + test
+- [x] `encoded` namespace in `src/scan-cache.js` (kept across fingerprint changes) + test
+- [x] `singleFileDecision` honours `encodedKbps` + test
+- [x] converter records/clears `encoded`, logs reported vs effective bitrate + regression tests
+- [x] README: document the guard and the size-based check
+- [x] lint + full test run
