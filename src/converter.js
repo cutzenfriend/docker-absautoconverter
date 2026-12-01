@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const { PAGE_SIZE } = require('./abs-client');
-const { describeError, isClientError } = require('./log');
+const { describeError, isClientError, formatClock, formatDuration } = require('./log');
 const media = require('./media');
 const { ScanCache, SINGLE_FILE, SKIPPED_M4B, ENCODED } = require('./scan-cache');
 
@@ -46,11 +46,12 @@ function progressBar(percent) {
  */
 class Converter {
   /**
-   * @param {{ config: object, client: import('./abs-client').AbsClient, failures: import('./failures').FailureTracker, scanCache?: ScanCache, log: (msg: string) => void }} deps
-   *   scanCache defaults to an in-memory cache
+   * @param {{ config: object, client: import('./abs-client').AbsClient, failures: import('./failures').FailureTracker, scanCache?: ScanCache, log: (msg: string) => void, now?: () => Date }} deps
+   *   scanCache defaults to an in-memory cache; `now` is injectable for tests
    */
-  constructor({ config, client, failures, scanCache, log }) {
+  constructor({ config, client, failures, scanCache, log, now }) {
     this.config = config;
+    this.now = now || (() => new Date());
     this.client = client;
     this.failures = failures;
     this.log = log;
@@ -164,6 +165,7 @@ class Converter {
   /**
    * Live progress from Audiobookshelf (task_progress). Only books this
    * converter started are reported, once per PROGRESS_MILESTONES entry crossed.
+   * Encode lines carry a rough ETA; embeds take seconds, so theirs don't.
    * @param {string} itemId
    * @param {number} progress 0-100
    */
@@ -175,7 +177,25 @@ class Converter {
     if (step <= (pending.progressStep || 0)) return;
     pending.progressStep = step;
     const what = pending.embed ? 'Embedding metadata' : 'Encoding';
-    this.logFor(pending.libraryId)(`${what}: ${pending.title} ${progressBar(step)}`);
+    const eta = pending.embed ? null : this.describeEta(pending, progress);
+    this.logFor(pending.libraryId)(`${what}: ${pending.title} ${progressBar(step)}${eta ? ` (${eta})` : ''}`);
+  }
+
+  /**
+   * Linear estimate of an encode's remaining time: the time so far, scaled to
+   * the share still to do. ffmpeg's rate is steady, but the estimate leaves
+   * out the m4b being moved into place after 100%, and encodes speed up when
+   * parallel ones finish, so it's only a rough guide.
+   * @param {{ startedAt: string }} pending
+   * @param {number} progress 0-100, the actual value (not the milestone)
+   * @returns {string | null} e.g. "~3m 10s left, ETA 12:12"; null if unknowable
+   */
+  describeEta(pending, progress) {
+    const now = this.now();
+    const elapsedMs = now.getTime() - Date.parse(pending.startedAt);
+    if (!(elapsedMs > 0) || !(progress > 0) || progress >= 100) return null;
+    const remainingMs = elapsedMs * (100 - progress) / progress;
+    return `~${formatDuration(remainingMs)} left, ETA ${formatClock(new Date(now.getTime() + remainingMs), now)}`;
   }
 
   /**
@@ -329,8 +349,12 @@ class Converter {
       const after = media.summarizeAudioFiles(files);
       const before = pending.before;
       const beforeText = before ? `${before.fileCount} file(s), ${before.codec || '?'} @ ${before.bitrate || '?'}` : 'unknown source';
-      const sizeText = media.describeSizeChange(before && before.sizeBytes, after.sizeBytes);
-      this.logFor(pending.libraryId)(`Conversion completed: ${pending.title} (${beforeText} -> ${after.codec || '?'} @ ${after.bitrate || '?'})${sizeText ? `, ${sizeText}` : ''}`);
+      const finishedAt = this.now();
+      const extras = [
+        media.describeSizeChange(before && before.sizeBytes, after.sizeBytes),
+        `took ${formatDuration(finishedAt.getTime() - Date.parse(pending.startedAt))}`,
+      ].filter(Boolean);
+      this.logFor(pending.libraryId)(`Conversion completed: ${pending.title} (${beforeText} -> ${after.codec || '?'} @ ${after.bitrate || '?'}), ${extras.join(', ')}`);
       if (bitrateMatched === false) {
         this.logFor(pending.libraryId)(`WARNING: "${pending.title}" was encoded at ${after.bitrate} but ${pending.requestedKbps}k was requested`);
       }
@@ -342,7 +366,7 @@ class Converter {
         title: pending.title,
         itemId,
         startedAt: pending.startedAt,
-        finishedAt: new Date().toISOString(),
+        finishedAt: finishedAt.toISOString(),
         requestedBitrate: `${pending.requestedKbps}k`,
         bitrateMatched,
         before,
@@ -398,7 +422,7 @@ class Converter {
         title: pending.title,
         itemId,
         startedAt: pending.startedAt,
-        finishedAt: new Date().toISOString(),
+        finishedAt: this.now().toISOString(),
         updatedFields: pending.differences,
       });
       this.recordOutcome(itemId, 'embedded');
@@ -442,7 +466,7 @@ class Converter {
       libraryId,
       title: item.title,
       metadataKey: item.metadataKey,
-      startedAt: new Date().toISOString(),
+      startedAt: this.now().toISOString(),
       requestedKbps: kbps,
       before: media.summarizeAudioFiles(files),
       singleFile,
@@ -464,7 +488,7 @@ class Converter {
       libraryId,
       title: item.title,
       metadataKey: item.metadataKey,
-      startedAt: new Date().toISOString(),
+      startedAt: this.now().toISOString(),
       embed: true,
       differences,
     });

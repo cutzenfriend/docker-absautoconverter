@@ -191,3 +191,6 @@ when a batch of work ended and no hint of when the next cycle runs.
 | Batch summary | `recordOutcome` replaces the bare `pending.delete` calls and tallies converted / embedded / failed / unknown plus sizes. `maybeFinishBatch` logs `All work finished: …` once `pending` is empty, deferred to the end of a running cycle so work the cycle starts joins the same batch |
 | `index.js` | `Next run: <local time>` (node-cron `getNextRun()`) after every cycle and after a summary triggered by `task_finished` |
 | `describeConfig` | `MAX_PARALLEL_CONVERSIONS` says it counts encodes only; `MAX_PENDING_EMBEDS` is printed |
+| ETA | `describeEta`: elapsed since `startedAt` × (100 − p) / p, using the actual progress value. Checked against a real run (5 parallel encodes): within ~1–2 min at 33% and ~30 s at 66%. Encodes only |
+| Duration | Completion line ends with `took 4m 29s` (`startedAt` → outcome check); the conversion log already has both timestamps |
+| Clock | `Converter` takes an optional `now()` so ETA and duration are testable |

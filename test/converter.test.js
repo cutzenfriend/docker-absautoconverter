@@ -53,7 +53,16 @@ const mp3s = (n, kbps = 128) => ({
   updatedAt: 1, metadata: {}, files: Array.from({ length: n }, (_, i) => ({ path: `/lib/x/${i}.mp3`, codec: 'mp3', bitrateKbps: kbps, channels: 2, metaTags: {} })),
 });
 
-function setup(clientOptions, configOver = {}, scanCacheOptions = null) {
+/**
+ * Controllable clock for ETA and duration tests; starts at 2026-12-01 12:00:00 local.
+ * @returns {{ now: () => Date, advance: (seconds: number) => void }}
+ */
+function fakeClock() {
+  let t = new Date(2026, 11, 1, 12, 0, 0).getTime();
+  return { now: () => new Date(t), advance: (seconds) => { t += seconds * 1000; } };
+}
+
+function setup(clientOptions, configOver = {}, scanCacheOptions = null, now = undefined) {
   const logs = [];
   const log = (m) => logs.push(m);
   const config = {
@@ -65,7 +74,7 @@ function setup(clientOptions, configOver = {}, scanCacheOptions = null) {
   const failures = new FailureTracker({ path: null, maxFailures: config.maxConversionFailures, log });
   const scanCache = scanCacheOptions ? new ScanCache({ ...scanCacheOptions, log }) : undefined;
   if (scanCache) scanCache.load();
-  return { converter: new Converter({ config, client, failures, scanCache, log }), client, failures, logs };
+  return { converter: new Converter({ config, client, failures, scanCache, log, now }), client, failures, logs };
 }
 
 test('a rejected encode does not use a slot and counts as a failure', async () => {
@@ -307,7 +316,8 @@ test('single-file summaries are reported per library', async () => {
 });
 
 test('progress is logged at 33% and 66% only, for books this converter started', async () => {
-  const { converter, logs } = setup({ multi: [item('a'), item('b')], details: { a: mp3s(2), b: mp3s(2) } });
+  // A stopped clock: no time has passed, so no ETA (covered by its own tests)
+  const { converter, logs } = setup({ multi: [item('a'), item('b')], details: { a: mp3s(2), b: mp3s(2) } }, {}, null, fakeClock().now);
   await converter.runCycle();
   for (const p of [3, 32.9, 33, 40, 65, 70, 99, 100]) converter.reportProgress('a', p);
   converter.reportProgress('b', 80); // one jump past both milestones logs once
@@ -456,23 +466,62 @@ test('a cycle overlapping an embed task_finished checks it once', async () => {
   assert.deepEqual(client.calls.scan, ['e']);
 });
 
-test('the completion line shows before and after file size', async () => {
+test('the completion line shows before and after file size and how long it took', async () => {
+  const clock = fakeClock();
   const before = { updatedAt: 1, metadata: {}, files: [{ path: '/x/a.m4b', codec: 'aac', bitrateKbps: 128, sizeBytes: 400 * MB, metaTags: {} }] };
-  const { converter, client, logs } = setup({ single: [item('s')], details: { s: before } }, capConfig);
+  const { converter, client, logs } = setup({ single: [item('s')], details: { s: before } }, capConfig, null, clock.now);
   await converter.runCycle();
+  clock.advance(269);
   client.getItemDetails = async () => ({ updatedAt: 2, metadata: {}, files: [{ path: '/x/a.m4b', codec: 'aac', bitrateKbps: 64, sizeBytes: 200 * MB, metaTags: {} }] });
   await converter.handleTaskFinished('s', {});
   assert.ok(logs.includes(
-    '[Audiobooks lib] Conversion completed: Book s (1 file(s), aac @ 128k -> aac @ 64k), 400.0 MB -> 200.0 MB, 50% smaller',
+    '[Audiobooks lib] Conversion completed: Book s (1 file(s), aac @ 128k -> aac @ 64k), 400.0 MB -> 200.0 MB, 50% smaller, took 4m 29s',
   ));
 });
 
 test('the completion line leaves sizes out when Audiobookshelf has none', async () => {
-  const { converter, client, logs } = setup({ single: [item('s')], details: { s: staleSingle(1) } }, capConfig);
+  const clock = fakeClock();
+  const { converter, client, logs } = setup({ single: [item('s')], details: { s: staleSingle(1) } }, capConfig, null, clock.now);
   await converter.runCycle();
+  clock.advance(45);
   client.getItemDetails = async () => encodedDetails();
   await converter.handleTaskFinished('s', {});
-  assert.ok(logs.includes('[Audiobooks lib] Conversion completed: Book s (1 file(s), aac @ 126k -> aac @ 64k)'));
+  assert.ok(logs.includes('[Audiobooks lib] Conversion completed: Book s (1 file(s), aac @ 126k -> aac @ 64k), took 45s'));
+});
+
+test('encode progress lines carry a linear ETA; embed lines do not', async () => {
+  const clock = fakeClock();
+  const { converter, logs } = setup(
+    { single: [item('s'), item('e')], details: { s: staleSingle(1), e: untaggedM4b() } },
+    { ...capConfig, embedMetadata: true }, null, clock.now,
+  );
+  await converter.runCycle();
+  // Numbers from a real run: 33% after 94 s, 66% after 187 s
+  clock.advance(94);
+  converter.reportProgress('s', 33);
+  clock.advance(93);
+  converter.reportProgress('s', 66);
+  converter.reportProgress('e', 50);
+  const progress = logs.filter((l) => /(Encoding|Embedding metadata): /.test(l));
+  assert.deepEqual(progress, [
+    '[Audiobooks lib] Encoding: Book s ███░░░░░░░ 33% (~3m 11s left, ETA 12:04)',
+    '[Audiobooks lib] Encoding: Book s ███████░░░ 66% (~1m 36s left, ETA 12:04)',
+    '[Audiobooks lib] Embedding metadata: Book e ███░░░░░░░ 33%',
+  ]);
+});
+
+test('the ETA uses the actual progress, not the milestone, and shows the date past midnight', async () => {
+  const clock = fakeClock();
+  const { converter, logs } = setup({ single: [item('s')], details: { s: staleSingle(1) } }, capConfig, null, clock.now);
+  await converter.runCycle();
+  // 50% after 2 h: logged as the 33% milestone, but 2 h left (not 4 h) → 16:00
+  clock.advance(2 * 3600);
+  converter.reportProgress('s', 50);
+  assert.match(logs.at(-1), /33% \(~2h 0m left, ETA 16:00\)$/);
+  // 66.7% at 22:00 (10 h in) → 5 h left, past midnight
+  clock.advance(8 * 3600);
+  converter.reportProgress('s', 200 / 3);
+  assert.match(logs.at(-1), /66% \(~5h 0m left, ETA 2026-12-02 03:00\)$/);
 });
 
 test('one summary line once the last pending job of a batch finishes', async () => {

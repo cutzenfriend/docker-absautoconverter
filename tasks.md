@@ -74,3 +74,6 @@
 - [x] `describeConfig`: say slots are encode-only, show `MAX_PENDING_EMBEDS` + test
 - [x] README
 - [x] lint + full test run + startup smoke test
+- [x] Linear ETA on encode progress lines (actual progress, not the milestone; date shown past midnight); none for embeds + tests
+- [x] `took …` on the completion line + tests; injectable clock (`now`) in `Converter`
+- [x] `formatClock` / `formatDuration` in `src/log.js` + `test/log.test.js`

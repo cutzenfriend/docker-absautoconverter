@@ -123,9 +123,9 @@ Audiobookshelf doesn't include progress in its task list. It pushes `task_progre
 
 ```
 [Audiobooks ed02e785] Starting single-file conversion: Dracula (aac @ 196k -> m4b @ 64k)
-[Audiobooks ed02e785] Encoding: Dracula ███░░░░░░░ 33%
-[Audiobooks ed02e785] Encoding: Dracula ███████░░░ 66%
-[Audiobooks ed02e785] Conversion completed: Dracula (1 file(s), aac @ 196k -> aac @ 65k), 548.2 MB -> 182.0 MB, 67% smaller
+[Audiobooks ed02e785] Encoding: Dracula ███░░░░░░░ 33% (~3m 29s left, ETA 12:12)
+[Audiobooks ed02e785] Encoding: Dracula ███████░░░ 66% (~1m 45s left, ETA 12:12)
+[Audiobooks ed02e785] Conversion completed: Dracula (1 file(s), aac @ 196k -> aac @ 65k), 548.2 MB -> 182.0 MB, 67% smaller, took 4m 53s
 
 [Audiobooks ed02e785] Starting metadata embed: Crown of Midnight (differs in: title, album)
 [Audiobooks ed02e785] Embedding metadata: Crown of Midnight ███░░░░░░░ 33%
@@ -135,7 +135,9 @@ Audiobookshelf doesn't include progress in its task list. It pushes `task_progre
 
 The completion line is written as soon as Audiobookshelf reports the task finished, along with the `CONVERSION_LOG_PATH` entry, instead of on the next cycle. For an embed, the item is rescanned and its tags compared first, so "Metadata embedded" means the new tags were read back. If Audiobookshelf reports the task as failed, its reason is logged and the failure counts as usual. With `LOG_PROGRESS=false`, there are no progress lines and completions are reported on the next cycle.
 
-The size change on a completion line is left out when Audiobookshelf doesn't report a file size.
+The ETA on encode progress lines is linear: the time so far, scaled to the share still to do. It is usually within a minute or two, but it is rough. It leaves out the few seconds Audiobookshelf spends moving the m4b into place after 100%, and with several encodes running at once, the rest speed up as others finish, so it tends to run a little late. Embeds take seconds, so their lines have no ETA. ETAs past midnight include the date.
+
+The completion line shows the size change (left out when Audiobookshelf doesn't report a file size) and how long the conversion took, from the moment Audiobookshelf accepted it.
 
 When the last conversion or embed in flight finishes, one summary line covers everything started since the converter was last idle, followed by the next scheduled run:
 
