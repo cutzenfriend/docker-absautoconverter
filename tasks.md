@@ -14,3 +14,16 @@
 - [x] README rewrite
 - [x] Verify: lint, tests, production-install smoke test against a mock ABS (docker build runs in CI; Docker Hub is unreachable from the dev sandbox)
 - [x] Commit, push, open PR
+
+## Persistent scan cache
+
+- [x] `src/persist.js` (atomic JSON save, corrupt-file handling) + tests
+- [x] Refactor `FailureTracker` onto `persist.js`; existing failure tests stay green
+- [x] `src/scan-cache.js` (namespaces, dirty flag, flush, config fingerprint) + tests
+- [x] `SCAN_CACHE_PATH` in `src/config.js` + `describeConfig` line + config test
+- [x] Wire into `Converter` (replace both Maps, flush per cycle) + converter tests (restart keeps skips; fingerprint change re-checks)
+- [x] Wire into `index.js` (load at startup, flush on shutdown)
+- [x] `SINGLE_FILE_CHECK_BUDGET` default 100 → 500 (+ config test)
+- [x] README, quadlet, compose
+- [x] Verify: `npm run lint`, `npm test`
+- [x] Branch, push, open PR

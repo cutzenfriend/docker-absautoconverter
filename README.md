@@ -47,13 +47,14 @@ The API token must belong to an Audiobookshelf **admin** user. It is sent only i
 | `CODEC` | Audiobookshelf default (`aac`) | Codec passed to the encoder |
 | `MAX_CONVERSION_FAILURES` | `3` | Failed attempts before a book is skipped |
 | `FAILURE_PERSIST_PATH` | — | JSON file that keeps failure counts across restarts, e.g. `/data/failures.json` |
+| `SCAN_CACHE_PATH` | — | JSON file that remembers books already checked and needing nothing, so a restart doesn't re-inspect the whole library, e.g. `/data/scan-cache.json` |
 | `CONVERSION_LOG_PATH` | — | JSON-lines log of completed conversions and embeds, e.g. `/data/conversions.log` |
 | `CONVERT_SINGLE_FILES` | `false` | Re-encode single-file books more than 10% above the target (`BITRATE_CAP`, else `BITRATE`). Disabled with `BITRATE=source` and no cap |
 | `CONVERT_NON_M4B` | `false` | Convert single-file books that aren't `.m4b`, whatever their bitrate |
 | `EMBED_METADATA` | `false` | Quick-embed Audiobookshelf metadata into single-file books whose tags differ |
 | `DO_NOT_MERGE_M4B` | `false` | Skip multi-file books that contain any `.m4b` part |
 | `HTTP_TIMEOUT_MS` | `30000` | Timeout for every Audiobookshelf API request |
-| `SINGLE_FILE_CHECK_BUDGET` | `100` | Maximum single-file books inspected per cycle |
+| `SINGLE_FILE_CHECK_BUDGET` | `500` | Maximum single-file books inspected per cycle. Set it above your library size to check everything in one cycle |
 | `MAX_PENDING_EMBEDS` | `10` | Maximum metadata embeds waiting in Audiobookshelf's queue at once |
 | `HEALTH_MAX_CYCLE_MINUTES` | `180` | The health check fails if one cycle runs longer than this |
 | `TZ` | UTC | Time zone for log timestamps and the cron schedule |
@@ -95,6 +96,8 @@ With `CONVERSION_LOG_PATH`, each completed encode appends one line:
 
 - Multi-file books always get slots first; single-file conversions use whatever slots are left.
 - At most `SINGLE_FILE_CHECK_BUDGET` books are inspected per cycle. Books that need nothing are cached until they change in Audiobookshelf.
+- Without `SCAN_CACHE_PATH` that cache is in memory, so every restart (including `AutoUpdate` image pulls) re-inspects the library from the start. With it, the cache is saved once per cycle (atomically, like the failure file) and loaded at startup.
+- The cache file records a fingerprint of `BITRATE`, `BITRATE_CAP`, `CODEC`, `CONVERT_SINGLE_FILES`, `CONVERT_NON_M4B`, `EMBED_METADATA` and `DO_NOT_MERGE_M4B`. If any of these change, the cache is discarded at startup and every book is checked again. Deleting the file has the same effect.
 - `EMBED_METADATA` compares title, author, album (title plus subtitle), narrator, genre, year and series. Fields that are empty in Audiobookshelf are ignored.
   - After an embed, the item is rescanned and compared again.
   - Books stored directly in the library root, not in their own folder, can't be rescanned, so they are skipped.

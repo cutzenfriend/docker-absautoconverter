@@ -33,6 +33,7 @@ Environment=BITRATE_CAP=64k
 Environment=CONVERT_SINGLE_FILES=true
 Environment=CONVERT_NON_M4B=true
 Environment=FAILURE_PERSIST_PATH=/data/failures.json
+Environment=SCAN_CACHE_PATH=/data/scan-cache.json
 Environment=CONVERSION_LOG_PATH=/data/conversions.log
 
 HealthCmd=node healthcheck.js

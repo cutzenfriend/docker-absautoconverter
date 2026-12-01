@@ -17,6 +17,8 @@ test('defaults and normalisation', () => {
   assert.equal(config.bitrateCapKbps, null);
   assert.equal(config.httpTimeoutMs, 30000);
   assert.equal(config.runOnStart, false);
+  assert.equal(config.singleFileCheckBudget, 500);
+  assert.equal(config.scanCachePath, null);
   assert.deepEqual(warnings, []);
   assert.ok(Object.isFrozen(config));
 });
@@ -72,4 +74,11 @@ test('TOKEN_FILE', () => {
     () => loadConfig({ ...noToken, TOKEN_FILE: '/x' }, { readFile: () => { throw new Error('ENOENT'); } }),
     /could not be read/,
   );
+});
+
+test('SCAN_CACHE_PATH is read and described', () => {
+  const { describeConfig } = require('../src/config');
+  const { config } = loadConfig({ ...base, SCAN_CACHE_PATH: '/data/scan-cache.json' });
+  assert.equal(config.scanCachePath, '/data/scan-cache.json');
+  assert.ok(describeConfig(config).includes('SCAN_CACHE_PATH: /data/scan-cache.json'));
 });

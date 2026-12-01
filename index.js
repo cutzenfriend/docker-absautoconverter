@@ -5,6 +5,7 @@ const cron = require('node-cron');
 const { loadConfig, describeConfig, ConfigError } = require('./src/config');
 const { AbsClient } = require('./src/abs-client');
 const { FailureTracker } = require('./src/failures');
+const { ScanCache, scanFingerprint } = require('./src/scan-cache');
 const { Converter } = require('./src/converter');
 const { log, describeError } = require('./src/log');
 
@@ -27,7 +28,9 @@ try {
 
 const failures = new FailureTracker({ path: config.failurePersistPath, maxFailures: config.maxConversionFailures, log });
 failures.load();
-const converter = new Converter({ config, client: new AbsClient(config), failures, log });
+const scanCache = new ScanCache({ path: config.scanCachePath, fingerprint: scanFingerprint(config), log });
+scanCache.load();
+const converter = new Converter({ config, client: new AbsClient(config), failures, scanCache, log });
 
 /** Start time of the running cycle, or null when idle. */
 let cycleStartedAt = null;
@@ -83,7 +86,8 @@ if (config.runOnStart) runCycle('startup');
 
 /**
  * Stop scheduling, give a running cycle a short grace period, then exit.
- * Pending outcomes are in memory only; failure counts are already persisted.
+ * Pending outcomes are in memory only; failure counts are already persisted,
+ * and the scan cache is flushed here in case the cycle was cut short.
  * @param {string} signal
  */
 async function shutdown(signal) {
@@ -96,6 +100,7 @@ async function shutdown(signal) {
     const timeout = new Promise((resolve) => setTimeout(resolve, SHUTDOWN_GRACE_MS).unref());
     await Promise.race([currentCycle, timeout]);
   }
+  scanCache.flush();
   process.exit(0);
 }
 

@@ -47,3 +47,31 @@ test/*.test.js      node:test unit tests
 - `TOKEN_FILE`, `HTTP_TIMEOUT_MS`, `SINGLE_FILE_CHECK_BUDGET`, `MAX_PENDING_EMBEDS`, `HEALTH_MAX_CYCLE_MINUTES`
 - `TZ` no longer defaults to Europe/Berlin (container default UTC)
 - Booleans are strict: `true/1/yes/on` or `false/0/no/off`; anything else is a config error
+
+## Persistent scan cache
+
+**Problem.** `checkedSingleFile` (single-file books found to need nothing) and
+`skippedM4b` (multi-file books skipped by `DO_NOT_MERGE_M4B`) are in-memory
+`Map`s. Every container restart, including every `AutoUpdate=registry` pull,
+empties them, so the next cycles re-inspect the library from the first page,
+`SINGLE_FILE_CHECK_BUDGET` books at a time. On a large library with a sparse
+cron schedule (e.g. 346 books, every 6 h), a full pass takes most of a day and
+a restart partway through means the tail of the library is rarely checked.
+
+**Fix.**
+
+| Piece | Change |
+|-------|--------|
+| `src/persist.js` (new) | `loadJson(path, log, label)` / `saveJsonAtomic(path, data, log, label)` extracted from `FailureTracker`: temp file + `rename`, corrupt file moved to `*.corrupt-<ts>`. `FailureTracker` switches to these (DRY, no behaviour change) |
+| `src/scan-cache.js` (new) | `ScanCache`: `get/set/delete` of `itemId → updatedAt` in two namespaces (`singleFile`, `skippedM4b`), a dirty flag, and `flush()` that saves once if anything changed |
+| Config fingerprint | The file stores a fingerprint of the settings that decide "nothing to do" (`BITRATE`, `BITRATE_CAP`, `CODEC`, `CONVERT_SINGLE_FILES`, `CONVERT_NON_M4B`, `EMBED_METADATA`, `DO_NOT_MERGE_M4B`). On load, a different fingerprint discards the cache with a log line, so changing e.g. `BITRATE_CAP` re-checks everything as it does today |
+| `src/config.js` | New `SCAN_CACHE_PATH` (default unset = in-memory only, same opt-in model as `FAILURE_PERSIST_PATH`). `SINGLE_FILE_CHECK_BUDGET` default raised 100 → 500 so typical libraries are fully checked in one cycle |
+| `src/converter.js` | Replace both `Map`s with the injected `ScanCache`; call `flush()` at the end of every cycle (one write per cycle, not one per book) |
+| `index.js` | Construct + `load()` the cache; `flush()` on SIGTERM/SIGINT after the running cycle finishes |
+| Pruning | Entries are only an `updatedAt` per item (~60 bytes); deleted books are left in place. A changed `updatedAt` already invalidates an entry, so a stale entry can never cause a wrong skip |
+| Docs | README env table + behaviour note; quadlet + compose examples set `SCAN_CACHE_PATH=/data/scan-cache.json` |
+
+**Correctness.** ABS bumps `updatedAt` on any metadata edit, rescan or file
+change, and every skip compares against it, so a persisted entry is exactly as
+safe as the in-memory one. The only new staleness source is a config change
+across restarts, which the fingerprint covers.

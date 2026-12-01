@@ -5,6 +5,10 @@ const assert = require('node:assert/strict');
 const { Converter } = require('../src/converter');
 const { FailureTracker } = require('../src/failures');
 const { PAGE_SIZE } = require('../src/abs-client');
+const { ScanCache, SINGLE_FILE, SKIPPED_M4B } = require('../src/scan-cache');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 
 const httpError = (status) => Object.assign(new Error(`status ${status}`), { response: { status, data: { error: 'x' } } });
 
@@ -41,7 +45,7 @@ const mp3s = (n, kbps = 128) => ({
   updatedAt: 1, metadata: {}, files: Array.from({ length: n }, (_, i) => ({ path: `/lib/x/${i}.mp3`, codec: 'mp3', bitrateKbps: kbps, channels: 2, metaTags: {} })),
 });
 
-function setup(clientOptions, configOver = {}) {
+function setup(clientOptions, configOver = {}, scanCacheOptions = null) {
   const logs = [];
   const log = (m) => logs.push(m);
   const config = {
@@ -51,7 +55,9 @@ function setup(clientOptions, configOver = {}) {
   };
   const client = fakeClient(clientOptions);
   const failures = new FailureTracker({ path: null, maxFailures: config.maxConversionFailures, log });
-  return { converter: new Converter({ config, client, failures, log }), client, failures, logs };
+  const scanCache = scanCacheOptions ? new ScanCache({ ...scanCacheOptions, log }) : undefined;
+  if (scanCache) scanCache.load();
+  return { converter: new Converter({ config, client, failures, scanCache, log }), client, failures, logs };
 }
 
 test('a rejected encode does not use a slot and counts as a failure', async () => {
@@ -120,7 +126,7 @@ test('DO_NOT_MERGE_M4B skips books with m4b parts and remembers them', async () 
   const { converter, client } = setup({ multi: [item('a')], details: { a: withM4b } }, { doNotMergeM4b: true });
   await converter.runCycle();
   assert.equal(client.calls.encode.length, 0);
-  assert.equal(converter.skippedM4b.get('a'), 1);
+  assert.equal(converter.scanCache.get(SKIPPED_M4B, 'a'), 1);
 });
 
 test('single-file conversion uses leftover slots and never upscales', async () => {
@@ -136,4 +142,64 @@ test('metadata embed is started when tags differ', async () => {
   await converter.runCycle();
   assert.deepEqual(client.calls.embed, ['s']);
   assert.equal(converter.pending.get('s').embed, true);
+});
+
+// A single-file m4b already at target with matching tags: needs nothing
+const doneM4b = () => ({ updatedAt: 1, metadata: {}, files: [{ path: '/x/a.m4b', codec: 'aac', bitrateKbps: 64, metaTags: {} }] });
+const cacheFile = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'abs-scan-')), 'scan-cache.json');
+
+test('scan cache survives a restart, so unchanged books are not re-inspected', async () => {
+  const file = cacheFile();
+  const single = Array.from({ length: 3 }, (_, i) => item(`s${i}`));
+  const details = Object.fromEntries(single.map((s) => [s.id, doneM4b()]));
+  const opts = { path: file, fingerprint: 'f1' };
+
+  const first = setup({ single, details }, { convertSingleFiles: true }, opts);
+  await first.converter.runCycle();
+  assert.match(first.logs.join('\n'), /checked 3 book\(s\)/);
+  assert.equal(fs.existsSync(file), true);
+
+  // "Restart": fresh converter + cache loaded from the same file
+  const second = setup({ single, details }, { convertSingleFiles: true }, opts);
+  let fetched = 0;
+  const original = second.client.getItemDetails.bind(second.client);
+  second.client.getItemDetails = async (id) => { fetched++; return original(id); };
+  await second.converter.runCycle();
+  assert.equal(fetched, 0);
+  assert.doesNotMatch(second.logs.join('\n'), /Single-file scan/);
+});
+
+test('a book changed in Audiobookshelf is re-inspected despite the cache', async () => {
+  const file = cacheFile();
+  const opts = { path: file, fingerprint: 'f1' };
+  const first = setup({ single: [item('s')], details: { s: doneM4b() } }, { convertSingleFiles: true }, opts);
+  await first.converter.runCycle();
+
+  const changed = { ...item('s'), updatedAt: 2 };
+  const second = setup({ single: [changed], details: { s: doneM4b() } }, { convertSingleFiles: true }, opts);
+  await second.converter.runCycle();
+  assert.match(second.logs.join('\n'), /checked 1 book\(s\)/);
+});
+
+test('changed conversion settings discard the persisted cache', async () => {
+  const file = cacheFile();
+  const first = setup({ single: [item('s')], details: { s: doneM4b() } }, { convertSingleFiles: true }, { path: file, fingerprint: 'old' });
+  await first.converter.runCycle();
+
+  const second = setup({ single: [item('s')], details: { s: doneM4b() } }, { convertSingleFiles: true }, { path: file, fingerprint: 'new' });
+  await second.converter.runCycle();
+  const text = second.logs.join('\n');
+  assert.match(text, /settings changed/);
+  assert.match(text, /checked 1 book\(s\)/);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).fingerprint, 'new');
+});
+
+test('a completed conversion forgets the cached single-file entry', async () => {
+  const { converter } = setup({ multi: [item('a')], details: { a: mp3s(2) } });
+  converter.scanCache.set(SINGLE_FILE, 'a', 1);
+  await converter.runCycle();
+  converter.client.listItems = async () => [];
+  converter.client.getItemDetails = async () => ({ updatedAt: 2, metadata: {}, files: [{ path: '/x/a.m4b', codec: 'aac', bitrateKbps: 64, metaTags: {} }] });
+  await converter.runCycle();
+  assert.equal(converter.scanCache.get(SINGLE_FILE, 'a'), undefined);
 });
