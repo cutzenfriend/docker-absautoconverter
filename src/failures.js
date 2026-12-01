@@ -1,6 +1,6 @@
 'use strict';
 
-const fs = require('fs');
+const { loadJson, saveJsonAtomic } = require('./persist');
 
 /**
  * Tracks failed conversion/embed attempts per item.
@@ -26,38 +26,20 @@ class FailureTracker {
 
   /** Load persisted state. A corrupt file is moved aside instead of being silently overwritten. */
   load() {
-    if (!this.path || !fs.existsSync(this.path)) return;
-    try {
-      const data = JSON.parse(fs.readFileSync(this.path, 'utf8'));
-      if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('not a JSON object');
-      for (const [itemId, value] of Object.entries(data)) {
-        // Old upstream files stored a plain number instead of an object
-        const entry = typeof value === 'number' ? { title: null, count: value } : value;
-        if (!entry || typeof entry.count !== 'number') continue;
-        this.entries.set(itemId, { title: entry.title || null, count: entry.count, metadataKey: entry.metadataKey || null });
-      }
-      this.log(`Loaded failure counts for ${this.entries.size} item(s) from ${this.path}`);
-    } catch (error) {
-      const aside = `${this.path}.corrupt-${Date.now()}`;
-      try {
-        fs.renameSync(this.path, aside);
-        this.log(`WARNING: failure file ${this.path} is unreadable (${error.message}); moved to ${aside} and starting fresh`);
-      } catch (renameError) {
-        this.log(`WARNING: failure file ${this.path} is unreadable (${error.message}) and could not be moved aside: ${renameError.message}`);
-      }
+    const data = loadJson(this.path, this.log, 'failure file');
+    if (!data) return;
+    for (const [itemId, value] of Object.entries(data)) {
+      // Old upstream files stored a plain number instead of an object
+      const entry = typeof value === 'number' ? { title: null, count: value } : value;
+      if (!entry || typeof entry.count !== 'number') continue;
+      this.entries.set(itemId, { title: entry.title || null, count: entry.count, metadataKey: entry.metadataKey || null });
     }
+    this.log(`Loaded failure counts for ${this.entries.size} item(s) from ${this.path}`);
   }
 
   /** Persist atomically so a kill mid-write can't leave a truncated file. */
   save() {
-    if (!this.path) return;
-    const tmp = `${this.path}.tmp`;
-    try {
-      fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.entries), null, 2), 'utf8');
-      fs.renameSync(tmp, this.path);
-    } catch (error) {
-      this.log(`Warning: failed to save failure counts to ${this.path}: ${error.message}`);
-    }
+    saveJsonAtomic(this.path, Object.fromEntries(this.entries), this.log, 'failure counts');
   }
 
   /**

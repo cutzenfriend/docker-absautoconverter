@@ -4,6 +4,7 @@ const fs = require('fs');
 const { PAGE_SIZE } = require('./abs-client');
 const { describeError, isClientError } = require('./log');
 const media = require('./media');
+const { ScanCache, SINGLE_FILE, SKIPPED_M4B } = require('./scan-cache');
 
 /** Give up on determining an outcome after this many failed checks */
 const MAX_OUTCOME_CHECKS = 3;
@@ -17,28 +18,36 @@ const MAX_OUTCOME_CHECKS = 3;
  *  3. start multi-file merges for free slots
  *  4. optionally scan single-file books (re-encode / convert / embed)
  *
- * State (pending outcomes, scan caches) is in memory; failure counts live in
- * the injected FailureTracker.
+ * Pending outcomes are in memory; failure counts live in the injected
+ * FailureTracker and scan results in the injected ScanCache (both optionally
+ * persisted). The scan cache is flushed once at the end of every cycle.
  */
 class Converter {
   /**
-   * @param {{ config: object, client: import('./abs-client').AbsClient, failures: import('./failures').FailureTracker, log: (msg: string) => void }} deps
+   * @param {{ config: object, client: import('./abs-client').AbsClient, failures: import('./failures').FailureTracker, scanCache?: ScanCache, log: (msg: string) => void }} deps
+   *   scanCache defaults to an in-memory cache
    */
-  constructor({ config, client, failures, log }) {
+  constructor({ config, client, failures, scanCache, log }) {
     this.config = config;
     this.client = client;
     this.failures = failures;
     this.log = log;
     /** Encodes/embeds we started whose outcome is not known yet */
     this.pending = new Map();
-    /** Single-file items found to need nothing → updatedAt at that time */
-    this.checkedSingleFile = new Map();
-    /** Multi-file items skipped by DO_NOT_MERGE_M4B → updatedAt at that time */
-    this.skippedM4b = new Map();
+    /** Items found to need nothing (single-file) or skipped by DO_NOT_MERGE_M4B → updatedAt at that time */
+    this.scanCache = scanCache || new ScanCache({ path: null, fingerprint: '', log });
   }
 
-  /** Run one full cycle. Never throws for expected API errors. */
+  /** Run one full cycle, then persist scan results. Never throws for expected API errors. */
   async runCycle() {
+    try {
+      await this.runCycleSteps();
+    } finally {
+      this.scanCache.flush();
+    }
+  }
+
+  async runCycleSteps() {
     let tasks;
     try {
       tasks = await this.client.getTasks();
@@ -126,7 +135,7 @@ class Converter {
         this.log(`WARNING: "${pending.title}" was encoded at ${after.bitrate} but ${pending.requestedKbps}k was requested`);
       }
       // The converted file is a new state; let the single-file scan look again
-      this.checkedSingleFile.delete(itemId);
+      this.scanCache.delete(SINGLE_FILE, itemId);
       this.failures.clear(itemId);
       this.writeConversionLog({
         type: 'encode',
@@ -165,7 +174,7 @@ class Converter {
     const remaining = media.getMetadataDifferences(details.metadata, details.files[0].metaTags);
     if (remaining.length === 0) {
       this.log(`Metadata embedded: ${pending.title} (updated: ${pending.differences.join(', ')})`);
-      this.checkedSingleFile.set(itemId, details.updatedAt);
+      this.scanCache.set(SINGLE_FILE, itemId, details.updatedAt);
       this.failures.clear(itemId);
       this.writeConversionLog({
         type: 'embed-metadata',
@@ -261,7 +270,7 @@ class Converter {
 
         for (const item of items) {
           if (slots <= 0) break;
-          if (this.skippedM4b.get(item.id) === item.updatedAt) continue;
+          if (this.scanCache.isCurrent(SKIPPED_M4B, item.id, item.updatedAt)) continue;
           if (this.isBusy(item.id, tasks)) { busy++; continue; }
           if (this.failures.isBlocked(item.id, item.metadataKey, item.title)) { blocked++; continue; }
 
@@ -276,7 +285,7 @@ class Converter {
 
           if (this.config.doNotMergeM4b && files.some((f) => media.isM4bPath(f.path))) {
             this.log(`Skipping (contains an m4b file): ${item.title}`);
-            this.skippedM4b.set(item.id, item.updatedAt);
+            this.scanCache.set(SKIPPED_M4B, item.id, item.updatedAt);
             continue;
           }
 
@@ -331,11 +340,11 @@ class Converter {
 
         for (const item of items) {
           if (!hasCapacity()) break;
-          if (this.checkedSingleFile.get(item.id) === item.updatedAt) continue;
+          if (this.scanCache.isCurrent(SINGLE_FILE, item.id, item.updatedAt)) continue;
           if (this.isBusy(item.id, tasks)) continue;
           if (this.failures.isBlocked(item.id, item.metadataKey, item.title)) {
             this.log(`Single-file skip: ${item.title} — too many failed attempts`);
-            this.checkedSingleFile.set(item.id, item.updatedAt);
+            this.scanCache.set(SINGLE_FILE, item.id, item.updatedAt);
             continue;
           }
 
@@ -351,7 +360,7 @@ class Converter {
           const files = details.files;
           if (files.length !== 1) {
             this.log(`Single-file skip: ${item.title} — item no longer has exactly one audio file`);
-            this.checkedSingleFile.set(item.id, item.updatedAt);
+            this.scanCache.set(SINGLE_FILE, item.id, item.updatedAt);
             continue;
           }
 
@@ -377,7 +386,7 @@ class Converter {
               // ABS can't rescan items stored directly in the library folder,
               // so the embed could never be verified
               this.log(`Single-file skip: ${item.title} — metadata differs (${differences.join(', ')}) but the file is not in its own folder, so the embed can't be verified`);
-              this.checkedSingleFile.set(item.id, item.updatedAt);
+              this.scanCache.set(SINGLE_FILE, item.id, item.updatedAt);
               continue;
             }
             if (!canEmbed()) continue; // embed queue full, pick it up next cycle
@@ -396,7 +405,7 @@ class Converter {
           }
           if (config.embedMetadata) reasons.push('embedded tags match Audiobookshelf');
           this.log(`Single-file skip: ${item.title} (${codec} @ ${sourceText}) — ${reasons.join(', ') || 'no single-file option applies'}, nothing to do`);
-          this.checkedSingleFile.set(item.id, item.updatedAt);
+          this.scanCache.set(SINGLE_FILE, item.id, item.updatedAt);
         }
 
         if (items.length < PAGE_SIZE) break; // last page

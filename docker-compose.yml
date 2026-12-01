@@ -24,6 +24,7 @@ services:
       # BITRATE_CAP: "64k"
       # CODEC: "aac"
       FAILURE_PERSIST_PATH: "/data/failures.json"
+      SCAN_CACHE_PATH: "/data/scan-cache.json"
       CONVERSION_LOG_PATH: "/data/conversions.log"
       # CONVERT_SINGLE_FILES: "true"
       # CONVERT_NON_M4B: "true"

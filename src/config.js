@@ -124,13 +124,14 @@ function loadConfig(env, { readFile = (p) => fs.readFileSync(p, 'utf8') } = {}) 
     codec,
     maxConversionFailures: int('MAX_CONVERSION_FAILURES', 3, 1),
     failurePersistPath: path('FAILURE_PERSIST_PATH'),
+    scanCachePath: path('SCAN_CACHE_PATH'),
     conversionLogPath: path('CONVERSION_LOG_PATH'),
     embedMetadata: bool('EMBED_METADATA'),
     convertSingleFiles,
     convertNonM4b: bool('CONVERT_NON_M4B'),
     doNotMergeM4b: bool('DO_NOT_MERGE_M4B'),
     httpTimeoutMs: int('HTTP_TIMEOUT_MS', 30000, 1000),
-    singleFileCheckBudget: int('SINGLE_FILE_CHECK_BUDGET', 100, 1),
+    singleFileCheckBudget: int('SINGLE_FILE_CHECK_BUDGET', 500, 1),
     maxPendingEmbeds: int('MAX_PENDING_EMBEDS', 10, 1),
     healthMaxCycleMinutes: int('HEALTH_MAX_CYCLE_MINUTES', 180, 1),
     healthFile: path('HEALTH_FILE') || '/tmp/abs-autoconverter-health.json',
@@ -159,9 +160,11 @@ function describeConfig(config) {
     `CODEC: ${config.codec || 'Audiobookshelf default (aac)'}`,
     `MAX_CONVERSION_FAILURES: ${config.maxConversionFailures}`,
     `FAILURE_PERSIST_PATH: ${config.failurePersistPath || 'not set (failure counts reset on restart)'}`,
+    `SCAN_CACHE_PATH: ${config.scanCachePath || 'not set (books are re-checked after every restart)'}`,
     `CONVERSION_LOG_PATH: ${config.conversionLogPath || 'not set (results only in container log)'}`,
     `CONVERT_SINGLE_FILES: ${onOff(config.convertSingleFiles)}, CONVERT_NON_M4B: ${onOff(config.convertNonM4b)}, EMBED_METADATA: ${onOff(config.embedMetadata)}, DO_NOT_MERGE_M4B: ${onOff(config.doNotMergeM4b)}`,
     `HTTP_TIMEOUT_MS: ${config.httpTimeoutMs}`,
+    `SINGLE_FILE_CHECK_BUDGET: ${config.singleFileCheckBudget}`,
   ];
 }
 
