@@ -59,3 +59,10 @@ test('getTasks splits encode and embed work', async () => {
   assert.deepEqual([...tasks.activeItemIds], ['a']);
   assert.deepEqual([...tasks.embedBusyItemIds].sort(), ['c', 'd']);
 });
+
+test('listLibraries returns id and name only', async () => {
+  const { http, requests } = recordingHttp({ libraries: [{ id: 'l1', name: 'Audiobooks', folders: [] }, { id: 'l2' }, null] });
+  const client = new AbsClient({}, http);
+  assert.deepEqual(await client.listLibraries(), [{ id: 'l1', name: 'Audiobooks' }, { id: 'l2', name: '' }]);
+  assert.equal(requests[0].url, 'https://abs.example.com/api/libraries');
+});

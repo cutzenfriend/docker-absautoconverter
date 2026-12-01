@@ -59,6 +59,16 @@ class AbsClient {
   }
 
   /**
+   * Libraries visible to the token's user.
+   * @returns {Promise<Array<{ id: string, name: string }>>}
+   */
+  async listLibraries() {
+    const { data } = await this.http.get('/api/libraries');
+    const libraries = (data && Array.isArray(data.libraries)) ? data.libraries : [];
+    return libraries.filter((l) => l && l.id).map((l) => ({ id: l.id, name: l.name || '' }));
+  }
+
+  /**
    * One page of library items filtered by track count.
    * @param {string} libraryId
    * @param {'single' | 'multi'} tracks
