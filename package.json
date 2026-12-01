@@ -1,6 +1,25 @@
 {
+  "name": "abs-autoconverter",
+  "version": "2.0.0",
+  "description": "Automatically convert Audiobookshelf books to single-file m4b via the Audiobookshelf API",
+  "private": true,
+  "license": "UNLICENSED",
+  "main": "index.js",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node index.js",
+    "test": "node --test",
+    "lint": "eslint ."
+  },
   "dependencies": {
-    "axios": "^1.6.2",
-    "node-cron": "^3.0.3"
+    "axios": "^1.21.1",
+    "node-cron": "^4.6.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0"
   }
 }

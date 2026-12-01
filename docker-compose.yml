@@ -1,14 +1,31 @@
-version: '3.3'
 services:
   abs-autoconverter:
-    image: cutzenfriend/abs-autoconverter:latest
+    image: ghcr.io/upmcplanetracker/docker-absautoconverter:latest
     container_name: abs-autoconverter
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - ./data:/data
     environment:
-      TZ: "Europe/Berlin"
-      DOMAIN: "https://abs.example.com" #Please edit - mandatory
-      LIBRARY_ID: "lib1-id,lib2-id" #Please edit - mandatory, comma-separated for multiple libraries
-      MAX_PARALLEL_CONVERSIONS: 3 #Keep CPU power in mind. Too many conversion in parallel decrease performance on your host!
-      #CRON_SETTING: #optional - default is: (20 * * * * ) - every hour at minute 20
-      BITRATE: "128k" #optional - default is 128k, set to "source" to match each item's original bitrate
-      TOKEN: "YOUR AUDIOBOOKSHELF API TOKEN" #Please edit - mandatory
+      TZ: "America/New_York"
+      DOMAIN: "https://abs.example.com"            # required
+      LIBRARY_ID: "lib1-id,lib2-id"                # required, comma-separated
+      TOKEN: "YOUR AUDIOBOOKSHELF API TOKEN"       # required (or TOKEN_FILE)
+      MAX_PARALLEL_CONVERSIONS: "3"                # default 5
+      # CRON_SETTING: "20 * * * *"
+      # RUN_ON_START: "true"
+      BITRATE: "128k"                              # or "source"
+      # BITRATE_CAP: "64k"
+      # CODEC: "aac"
+      FAILURE_PERSIST_PATH: "/data/failures.json"
+      CONVERSION_LOG_PATH: "/data/conversions.log"
+      # CONVERT_SINGLE_FILES: "true"
+      # CONVERT_NON_M4B: "true"
+      # EMBED_METADATA: "true"
+      # DO_NOT_MERGE_M4B: "true"
