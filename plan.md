@@ -101,3 +101,61 @@ looked like they needed work.
 **Known limit.** If the container stops while an encode is running and that
 encode then fails, the `encoded` entry remains and the book is not retried.
 Remove its id from `encoded` in the scan cache file to retry it.
+
+## Encode progress, library labels, dependency refresh
+
+Builds on the persistent scan cache branch.
+
+### 1. Live encode/embed progress
+
+Audiobookshelf (checked against v2.38.0 source) does **not** put progress in
+`GET /api/tasks`. `AbMergeManager` (encode-m4b) and `AudioMetadataManager`
+(embed-metadata) emit `task_progress` `{ libraryItemId, progress: 0-100 }`
+over Socket.IO, to admin sockets only. Sockets authenticate by emitting
+`auth` with the same API key/JWT used for REST (`SocketAuthority.authenticateSocket`),
+answered by `init` or `auth_failed`.
+
+| Piece | Change |
+|-------|--------|
+| `src/progress-feed.js` (new) | `ProgressFeed`: socket.io-client connection to `DOMAIN` (path `<base path>/socket.io`, so a reverse-proxy sub-path works), sends `auth`, forwards `task_progress` to a callback. Logs connect / auth failure once (no reconnect spam); stops reconnecting after `auth_failed` (bad key or non-admin). `io` is injectable for tests |
+| `Converter.reportProgress(itemId, pct)` | Only for items in `pending` (books this converter started). Logs a line each time the book crosses a 10% step: `[Audiobooks ed02e785] Encoding: Dracula ███████░░░ 70%`. Step state lives on the pending entry, so it is dropped with it |
+| Config | `LOG_PROGRESS` (default `true`). Off = no socket connection at all |
+| `index.js` | Start the feed after config load; close it on shutdown |
+| Dependency | `socket.io-client` (same major as ABS's `socket.io` 4.x) |
+
+Container logs are not a TTY (journald), so the "bar" is a printed line per
+10% step rather than a redrawn bar.
+
+### 2. Library labels in logs
+
+`LIBRARY_ID` already accepts a comma-separated list; libraries are processed
+in order and the API resolves each library's folders itself, so where the
+libraries live on disk doesn't matter. Only the log lines lacked context.
+
+| Piece | Change |
+|-------|--------|
+| `AbsClient.listLibraries()` | `GET /api/libraries` → `[{ id, name }]` |
+| `Converter.resolveLibraryLabels()` | Once per process (retried next cycle if the call fails). Label = `Name xxxxxxxx` (first 8 of the ID); fallback = first 8 of the ID. Logs the resolved list, and warns for a configured ID the token can't see (typo or no access) |
+| Logging | Every per-library line (scan, skip, start, outcome, progress, per-library summary) is prefixed `[label]`. `pending` records `libraryId` so outcome lines carry it too. Cycle-wide lines (slots, cycle complete) stay unprefixed |
+
+### 3. Dependency refresh
+
+| Piece | Change |
+|-------|--------|
+| Base image | `node:24-alpine` → `node:26-alpine` (Node 26 is the current LTS line) |
+| CI | `setup-node` 24 → 26 |
+| npm | axios 1.21.1, node-cron 4.6.0, eslint 10.16.0, @eslint/js 10.0.1, globals 17.15.0 are already the latest; add socket.io-client 4.8.4 |
+
+The encoder itself is the ffmpeg inside the Audiobookshelf image, not part of
+this repo; keeping it current means keeping the ABS image current.
+
+## Rescan before judging an encode
+
+Audiobookshelf's `AbMergeManager` copies the new m4b over the original track
+in place (`copyToExisting`) and never rescans the item, so `audioFiles[]`
+can still describe the old file when the converter checks the outcome. A good
+encode then looks failed: the `encoded` record is dropped, a failure is
+counted and the book is re-encoded (up to `MAX_CONVERSION_FAILURES`).
+`checkEncodeOutcome` now calls `POST /api/items/:id/scan` first; ABS
+re-probes audio files whose mtime/size changed (`BookScanner` →
+`AudioFileScanner.executeMediaFileScans`). A rescan error is ignored.

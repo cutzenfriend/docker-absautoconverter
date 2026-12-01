@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM node:24-alpine
+FROM node:26-alpine
 
 LABEL org.opencontainers.image.title="abs-autoconverter" \
       org.opencontainers.image.description="Automatically convert Audiobookshelf books to single-file m4b" \

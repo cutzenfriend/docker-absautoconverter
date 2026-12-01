@@ -54,6 +54,7 @@ The API token must belong to an Audiobookshelf **admin** user. It is sent only i
 | `EMBED_METADATA` | `false` | Quick-embed Audiobookshelf metadata into single-file books whose tags differ |
 | `DO_NOT_MERGE_M4B` | `false` | Skip multi-file books that contain any `.m4b` part |
 | `HTTP_TIMEOUT_MS` | `30000` | Timeout for every Audiobookshelf API request |
+| `LOG_PROGRESS` | `true` | Log live encode/embed progress (every 10%) from Audiobookshelf's Socket.IO feed. Needs an admin user's API key |
 | `SINGLE_FILE_CHECK_BUDGET` | `500` | Maximum single-file books inspected per cycle. Set it above your library size to check everything in one cycle |
 | `MAX_PENDING_EMBEDS` | `10` | Maximum metadata embeds waiting in Audiobookshelf's queue at once |
 | `HEALTH_MAX_CYCLE_MINUTES` | `180` | The health check fails if one cycle runs longer than this |
@@ -90,7 +91,7 @@ With `CONVERSION_LOG_PATH`, each completed encode appends one line:
 
 - `bitrateMatched` is `true` when the result is within 10% (and at least 8 kbps) of the requested bitrate.
 - Embeds are logged with `"type":"embed-metadata"` and `updatedFields`.
-- Outcomes are detected on the cycle after the task ends. Pending outcomes are kept in memory, so a restart in the middle of an encode loses that one entry.
+- Outcomes are detected on the cycle after the task ends. Before judging an encode, the converter asks Audiobookshelf to rescan the item: ABS writes the new m4b over the original in place without rescanning, so its stored bitrate can otherwise still describe the old file. Pending outcomes are kept in memory, so a restart in the middle of an encode loses that one entry.
 
 ## Single-file books
 
@@ -105,6 +106,24 @@ With `CONVERSION_LOG_PATH`, each completed encode appends one line:
   - After an embed, the item is rescanned and compared again.
   - Books stored directly in the library root, not in their own folder, can't be rescanned, so they are skipped.
   - A book that gets converted isn't embedded separately, because the conversion writes its metadata.
+
+## Multiple libraries
+
+Set `LIBRARY_ID` to a comma-separated list (`LIBRARY_ID=id1,id2`). Libraries are processed in that order, sharing the same conversion slots and check budget. Where the libraries live on disk doesn't matter: the converter only asks Audiobookshelf for each library's items by ID, and Audiobookshelf encodes the files in place.
+
+To find an ID, open the library in the web UI (the URL is `/library/<id>/...`), or call `GET /api/libraries`.
+
+Log lines about a library are prefixed with its name and the first 8 characters of its ID, e.g. `[Audiobooks ed02e785]`. The names are looked up once at startup. If a configured ID isn't visible to the API key, a warning is logged and the short ID is used instead.
+
+## Progress
+
+Audiobookshelf doesn't include progress in its task list. It pushes `task_progress` events over Socket.IO to admin users. With `LOG_PROGRESS=true` (the default), the converter keeps that connection open and logs each book it started every 10%:
+
+```
+[Audiobooks ed02e785] Encoding: Dracula ███████░░░ 70%
+```
+
+Container logs aren't a terminal, so this is a new line per step, not a bar redrawn in place. If the API key's user isn't an admin, the socket login is rejected: a warning is logged once, and progress is turned off while conversions carry on. Connection drops are logged once and retried in the background. A `DOMAIN` with a sub-path (`https://host/audiobookshelf`) connects to `/audiobookshelf/socket.io`.
 
 ## Health check
 

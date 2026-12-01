@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { Converter, describeSourceBitrate } = require('../src/converter');
+const { Converter, describeSourceBitrate, progressBar } = require('../src/converter');
 const { FailureTracker } = require('../src/failures');
 const { PAGE_SIZE } = require('../src/abs-client');
 const { ScanCache, SINGLE_FILE, SKIPPED_M4B, ENCODED } = require('../src/scan-cache');
@@ -14,7 +14,7 @@ const httpError = (status) => Object.assign(new Error(`status ${status}`), { res
 
 /** In-memory stand-in for AbsClient */
 function fakeClient({ multi = [], single = [], details = {}, tasks } = {}) {
-  const calls = { encode: [], embed: [], list: [] };
+  const calls = { encode: [], embed: [], list: [], scan: [] };
   return {
     calls,
     encodeErrors: new Map(),
@@ -31,7 +31,15 @@ function fakeClient({ multi = [], single = [], details = {}, tasks } = {}) {
       if (!details[id]) throw new Error('not found');
       return details[id];
     },
-    async scanItem() {},
+    libraries: [{ id: 'lib', name: 'Audiobooks' }],
+    async listLibraries() {
+      if (this.libraries instanceof Error) throw this.libraries;
+      return this.libraries;
+    },
+    async scanItem(id) {
+      calls.scan.push(id);
+      if (this.scanError) throw this.scanError;
+    },
     async encodeM4b(id, kbps, codec) {
       if (this.encodeErrors.has(id)) throw this.encodeErrors.get(id);
       calls.encode.push({ id, kbps, codec });
@@ -262,4 +270,76 @@ test('describeSourceBitrate flags a disagreeing Audiobookshelf value', () => {
   assert.equal(describeSourceBitrate({ bitrateKbps: 66, reportedKbps: 126 }), '66k (Audiobookshelf reports 126k)');
   assert.equal(describeSourceBitrate({ bitrateKbps: 64, reportedKbps: 66 }), '64k');
   assert.equal(describeSourceBitrate({ bitrateKbps: null, reportedKbps: null }), 'unknown');
+});
+
+test('log lines are labelled with library name and short id', async () => {
+  const { converter, logs } = setup({ multi: [item('a')], details: { a: mp3s(2) } }, { libraryIds: ['lib-0123456789'] });
+  converter.client.libraries = [{ id: 'lib-0123456789', name: 'Audiobooks' }];
+  await converter.runCycle();
+  const text = logs.join('\n');
+  assert.match(text, /Libraries: \[Audiobooks lib-0123\]/);
+  assert.match(text, /\[Audiobooks lib-0123\] Starting conversion: Book a/);
+  assert.match(text, /\[Audiobooks lib-0123\] No multi-file|\[Audiobooks lib-0123\] Starting/);
+  assert.equal(converter.pending.get('a').libraryId, 'lib-0123456789');
+});
+
+test('unknown library IDs are warned about; failed lookups fall back to short IDs and retry', async () => {
+  const { converter, client, logs } = setup({}, { libraryIds: ['missing-library-id'] });
+  client.libraries = new Error('down');
+  await converter.runCycle();
+  assert.match(logs.join('\n'), /Could not read library names/);
+  assert.equal(converter.libraryLabel('missing-library-id'), 'missing-');
+  client.libraries = [{ id: 'other', name: 'Other' }];
+  await converter.runCycle();
+  assert.match(logs.join('\n'), /library missing-library-id was not found/);
+  assert.equal(converter.libraryLabel('missing-library-id'), 'missing-');
+});
+
+test('single-file summaries are reported per library', async () => {
+  const done = (id) => [id, { updatedAt: 1, metadata: {}, files: [{ path: `/x/${id}.m4b`, codec: 'aac', bitrateKbps: 64, metaTags: {} }] }];
+  const { converter, client, logs } = setup({ details: Object.fromEntries([done('a'), done('b')]) }, { libraryIds: ['L1', 'L2'], convertSingleFiles: true });
+  client.libraries = [{ id: 'L1', name: 'One' }, { id: 'L2', name: 'Two' }];
+  client.listItems = async (libraryId, kind, page) => (kind === 'single' && page === 0 ? [item(libraryId === 'L1' ? 'a' : 'b')] : []);
+  await converter.runCycle();
+  const text = logs.join('\n');
+  assert.match(text, /\[One L1\] Single-file scan: checked 1 book/);
+  assert.match(text, /\[Two L2\] Single-file scan: checked 1 book/);
+});
+
+test('progress is logged once per 10% step, only for books this converter started', async () => {
+  const { converter, logs } = setup({ multi: [item('a')], details: { a: mp3s(2) } });
+  await converter.runCycle();
+  for (const p of [3, 9.9, 12, 15, 47, 47.5, 100, 100]) converter.reportProgress('a', p);
+  converter.reportProgress('someone-elses-item', 50);
+  const lines = logs.filter((l) => /Encoding: /.test(l));
+  assert.deepEqual(lines, [
+    '[Audiobooks lib] Encoding: Book a █░░░░░░░░░ 10%',
+    '[Audiobooks lib] Encoding: Book a ████░░░░░░ 40%',
+    '[Audiobooks lib] Encoding: Book a ██████████ 100%',
+  ]);
+  assert.equal(progressBar(70), '███████░░░ 70%');
+});
+
+test('the encode outcome check rescans the item first, and survives a rescan error', async () => {
+  const { converter, client, failures } = setup({ single: [item('s')], details: { s: staleSingle(1) } }, capConfig);
+  await converter.runCycle();
+  // ABS only shows the new 64k file after a rescan
+  client.scanItem = async (id) => {
+    client.calls.scan.push(id);
+    client.getItemDetails = async () => ({ updatedAt: 2, metadata: {}, files: [{ path: '/x/a.m4b', codec: 'aac', bitrateKbps: 64, metaTags: {} }] });
+  };
+  await converter.runCycle();
+  assert.deepEqual(client.calls.scan, ['s']);
+  assert.equal(converter.pending.has('s'), false);
+  assert.equal(failures.entries.has('s'), false);
+  assert.equal(converter.scanCache.get(ENCODED, 's'), 64);
+
+  const second = setup({ multi: [item('m')], details: { m: mp3s(2) } });
+  await second.converter.runCycle();
+  second.client.scanError = new Error('cannot rescan library-root item');
+  second.client.listItems = async () => [];
+  second.client.getItemDetails = async () => ({ updatedAt: 2, metadata: {}, files: [{ path: '/x/m.m4b', codec: 'aac', bitrateKbps: 64, metaTags: {} }] });
+  await second.converter.runCycle();
+  assert.equal(second.converter.pending.has('m'), false);
+  assert.equal(second.failures.entries.has('m'), false);
 });
