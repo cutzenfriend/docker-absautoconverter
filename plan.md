@@ -148,3 +148,14 @@ libraries live on disk doesn't matter. Only the log lines lacked context.
 
 The encoder itself is the ffmpeg inside the Audiobookshelf image, not part of
 this repo; keeping it current means keeping the ABS image current.
+
+## Rescan before judging an encode
+
+Audiobookshelf's `AbMergeManager` copies the new m4b over the original track
+in place (`copyToExisting`) and never rescans the item, so `audioFiles[]`
+can still describe the old file when the converter checks the outcome. A good
+encode then looks failed: the `encoded` record is dropped, a failure is
+counted and the book is re-encoded (up to `MAX_CONVERSION_FAILURES`).
+`checkEncodeOutcome` now calls `POST /api/items/:id/scan` first; ABS
+re-probes audio files whose mtime/size changed (`BookScanner` →
+`AudioFileScanner.executeMediaFileScans`). A rescan error is ignored.

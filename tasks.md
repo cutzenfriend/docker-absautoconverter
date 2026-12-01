@@ -49,3 +49,9 @@
 - [x] README, quadlet/compose comments
 - [x] Verify: lint, tests, end-to-end against a mock ABS with Socket.IO
 - [x] Branch, push, open PR (stacked on #2)
+
+## Rescan before judging an encode
+
+- [x] Land PR #3 (merged into `persistent-scan-cache` by mistake) on `main`
+- [x] `checkEncodeOutcome` rescans the item first; rescan errors ignored + test
+- [x] README note

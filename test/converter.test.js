@@ -14,7 +14,7 @@ const httpError = (status) => Object.assign(new Error(`status ${status}`), { res
 
 /** In-memory stand-in for AbsClient */
 function fakeClient({ multi = [], single = [], details = {}, tasks } = {}) {
-  const calls = { encode: [], embed: [], list: [] };
+  const calls = { encode: [], embed: [], list: [], scan: [] };
   return {
     calls,
     encodeErrors: new Map(),
@@ -36,7 +36,10 @@ function fakeClient({ multi = [], single = [], details = {}, tasks } = {}) {
       if (this.libraries instanceof Error) throw this.libraries;
       return this.libraries;
     },
-    async scanItem() {},
+    async scanItem(id) {
+      calls.scan.push(id);
+      if (this.scanError) throw this.scanError;
+    },
     async encodeM4b(id, kbps, codec) {
       if (this.encodeErrors.has(id)) throw this.encodeErrors.get(id);
       calls.encode.push({ id, kbps, codec });
@@ -315,4 +318,28 @@ test('progress is logged once per 10% step, only for books this converter starte
     '[Audiobooks lib] Encoding: Book a ██████████ 100%',
   ]);
   assert.equal(progressBar(70), '███████░░░ 70%');
+});
+
+test('the encode outcome check rescans the item first, and survives a rescan error', async () => {
+  const { converter, client, failures } = setup({ single: [item('s')], details: { s: staleSingle(1) } }, capConfig);
+  await converter.runCycle();
+  // ABS only shows the new 64k file after a rescan
+  client.scanItem = async (id) => {
+    client.calls.scan.push(id);
+    client.getItemDetails = async () => ({ updatedAt: 2, metadata: {}, files: [{ path: '/x/a.m4b', codec: 'aac', bitrateKbps: 64, metaTags: {} }] });
+  };
+  await converter.runCycle();
+  assert.deepEqual(client.calls.scan, ['s']);
+  assert.equal(converter.pending.has('s'), false);
+  assert.equal(failures.entries.has('s'), false);
+  assert.equal(converter.scanCache.get(ENCODED, 's'), 64);
+
+  const second = setup({ multi: [item('m')], details: { m: mp3s(2) } });
+  await second.converter.runCycle();
+  second.client.scanError = new Error('cannot rescan library-root item');
+  second.client.listItems = async () => [];
+  second.client.getItemDetails = async () => ({ updatedAt: 2, metadata: {}, files: [{ path: '/x/m.m4b', codec: 'aac', bitrateKbps: 64, metaTags: {} }] });
+  await second.converter.runCycle();
+  assert.equal(second.converter.pending.has('m'), false);
+  assert.equal(second.failures.entries.has('m'), false);
 });

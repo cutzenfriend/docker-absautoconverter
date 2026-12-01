@@ -91,7 +91,7 @@ With `CONVERSION_LOG_PATH`, each completed encode appends one line:
 
 - `bitrateMatched` is `true` when the result is within 10% (and at least 8 kbps) of the requested bitrate.
 - Embeds are logged with `"type":"embed-metadata"` and `updatedFields`.
-- Outcomes are detected on the cycle after the task ends. Pending outcomes are kept in memory, so a restart in the middle of an encode loses that one entry.
+- Outcomes are detected on the cycle after the task ends. Before judging an encode, the converter asks Audiobookshelf to rescan the item: ABS writes the new m4b over the original in place without rescanning, so its stored bitrate can otherwise still describe the old file. Pending outcomes are kept in memory, so a restart in the middle of an encode loses that one entry.
 
 ## Single-file books
 

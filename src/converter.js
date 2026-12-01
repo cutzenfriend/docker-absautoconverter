@@ -190,7 +190,23 @@ class Converter {
     }
   }
 
+  /**
+   * Judge a finished encode from the item's files.
+   *
+   * ABS writes the new m4b over the original file in place and does not
+   * rescan the item afterwards, so its stored bitrate and size can still
+   * describe the old file and make a good encode look failed. Asking for a
+   * rescan first makes ABS re-probe files whose mtime/size changed. A rescan
+   * error is not fatal (ABS can't rescan items stored directly in the
+   * library root); the check then uses whatever ABS has.
+   */
   async checkEncodeOutcome(itemId, pending) {
+    try {
+      await this.client.scanItem(itemId);
+    } catch {
+      // Fall through to the check with ABS's current data
+    }
+
     let details;
     try {
       details = await this.client.getItemDetails(itemId);
