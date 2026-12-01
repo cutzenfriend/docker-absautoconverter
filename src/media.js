@@ -17,8 +17,57 @@ function sourceKbpsOf(files) {
 }
 
 /**
+ * Total size of an item's audio files in bytes, or null if any size is unknown
+ * (a partial total would make the before/after comparison misleading).
+ * @param {Array<{ sizeBytes?: number | null }>} files
+ * @returns {number | null}
+ */
+function totalSizeBytes(files) {
+  if (!files || files.length === 0) return null;
+  let total = 0;
+  for (const f of files) {
+    if (!(f.sizeBytes > 0)) return null;
+    total += f.sizeBytes;
+  }
+  return total;
+}
+
+const SIZE_UNITS = ['B', 'KB', 'MB', 'GB', 'TB'];
+
+/**
+ * Human-readable size with 1024-based units, e.g. 412.3 MB.
+ * @param {number} bytes
+ * @returns {string}
+ */
+function formatBytes(bytes) {
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < SIZE_UNITS.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  return unit === 0 ? `${value} B` : `${value.toFixed(1)} ${SIZE_UNITS[unit]}`;
+}
+
+/**
+ * Size change for the completion line, e.g. "412.3 MB -> 206.1 MB, 50% smaller".
+ * @param {number | null | undefined} beforeBytes
+ * @param {number | null | undefined} afterBytes
+ * @returns {string | null} null when either size is unknown
+ */
+function describeSizeChange(beforeBytes, afterBytes) {
+  if (!(beforeBytes > 0) || !(afterBytes > 0)) return null;
+  const pct = Math.round((1 - afterBytes / beforeBytes) * 100);
+  let change;
+  if (pct > 0) change = `${pct}% smaller`;
+  else if (pct < 0) change = `${-pct}% larger`;
+  else change = 'about the same size';
+  return `${formatBytes(beforeBytes)} -> ${formatBytes(afterBytes)}, ${change}`;
+}
+
+/**
  * Compact before/after description of an item's audio files.
- * @param {Array<{ path: string | null, codec: string | null, bitrateKbps: number | null, channels: number | null }>} files
+ * @param {Array<{ path: string | null, codec: string | null, bitrateKbps: number | null, sizeBytes?: number | null, channels: number | null }>} files
  */
 function summarizeAudioFiles(files) {
   if (!files || files.length === 0) return null;
@@ -30,6 +79,7 @@ function summarizeAudioFiles(files) {
     path: files.length === 1 ? first.path : (first.path ? first.path.substring(0, first.path.lastIndexOf('/')) : null),
     codec: first.codec,
     bitrate: kbps ? `${kbps}k` : null,
+    sizeBytes: totalSizeBytes(files),
     channels: first.channels,
   };
 }
@@ -182,6 +232,9 @@ module.exports = {
   SINGLE_FILE_TOLERANCE,
   sourceKbpsOf,
   summarizeAudioFiles,
+  totalSizeBytes,
+  formatBytes,
+  describeSizeChange,
   isM4bPath,
   singleFileTargetKbps,
   multiFileBitrate,

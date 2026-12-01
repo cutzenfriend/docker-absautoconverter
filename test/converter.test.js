@@ -384,7 +384,7 @@ test('a cycle overlapping task_finished checks the outcome once', async () => {
   assert.equal(logs.filter((l) => /Conversion completed/.test(l)).length, 1);
 });
 
-test('task_finished ignores unknown items and embeds; a failed task is reported', async () => {
+test('task_finished ignores unknown items; a failed task is reported', async () => {
   const { converter, client, failures, logs } = setup({ multi: [item('a')], details: { a: mp3s(2) } });
   await converter.handleTaskFinished('nobody', {});
   await converter.runCycle();
@@ -394,4 +394,131 @@ test('task_finished ignores unknown items and embeds; a failed task is reported'
   assert.equal(failures.entries.get('a').count, 1);
   assert.equal(converter.pending.has('a'), false);
   assert.equal(client.calls.encode.length, 1);
+});
+
+// ------------------------------------------------ embed completion, sizes, batch summary
+
+const MB = 1024 ** 2;
+/** Single m4b whose embedded title differs from ABS */
+const untaggedM4b = (tagTitle = 'Old') => ({
+  updatedAt: 1, metadata: { title: 'New' }, files: [{ path: '/x/a.m4b', codec: 'aac', bitrateKbps: 64, sizeBytes: 100 * MB, metaTags: { tagTitle, tagAlbum: tagTitle } }],
+});
+
+test('task_finished logs a metadata embed as done right away', async () => {
+  const { converter, client, logs } = setup({ single: [item('e')], details: { e: untaggedM4b() } }, { embedMetadata: true });
+  await converter.runCycle();
+  converter.reportProgress('e', 40);
+  converter.reportProgress('e', 70);
+  // After the rescan ABS reads the new tags
+  client.getItemDetails = async () => untaggedM4b('New');
+  const batchDone = await converter.handleTaskFinished('e', { action: 'embed-metadata', isFinished: true });
+
+  const bookLines = logs.filter((l) => /Book e/.test(l) && !/Single-file scan|Conversion cycle/.test(l));
+  assert.equal(bookLines.length, 4);
+  assert.match(bookLines[0], /Starting metadata embed: Book e/);
+  assert.match(bookLines[1], /Embedding metadata: Book e .* 33%/);
+  assert.match(bookLines[2], /Embedding metadata: Book e .* 66%/);
+  assert.match(bookLines[3], /Metadata embedded: Book e \(updated: title, album\)/);
+  assert.deepEqual(client.calls.scan, ['e']);
+  assert.equal(converter.pending.has('e'), false);
+  assert.equal(batchDone, true);
+
+  // The next cycle neither reports nor re-checks it
+  client.listItems = async () => [];
+  await converter.runCycle();
+  assert.equal(logs.filter((l) => /Metadata embedded/.test(l)).length, 1);
+  assert.deepEqual(client.calls.scan, ['e']);
+});
+
+test('a failed embed reported by task_finished is logged and counted', async () => {
+  const { converter, failures, logs } = setup({ single: [item('e')], details: { e: untaggedM4b() } }, { embedMetadata: true });
+  await converter.runCycle();
+  await converter.handleTaskFinished('e', { isFailed: true, error: 'ffmpeg exited with code 1' });
+  const text = logs.join('\n');
+  assert.match(text, /reported the metadata embed of "Book e" as failed: ffmpeg exited with code 1/);
+  assert.match(text, /Metadata embed for "Book e" did not apply, still differs in: title, album/);
+  assert.equal(failures.entries.get('e').count, 1);
+  assert.equal(converter.pending.has('e'), false);
+});
+
+test('a cycle overlapping an embed task_finished checks it once', async () => {
+  const { converter, client, logs } = setup({ single: [item('e')], details: { e: untaggedM4b() } }, { embedMetadata: true });
+  await converter.runCycle();
+  client.listItems = async () => [];
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  client.getItemDetails = async () => { await gate; return untaggedM4b('New'); };
+  const fromSocket = converter.handleTaskFinished('e', {});
+  const fromCycle = converter.runCycle();
+  release();
+  await Promise.all([fromSocket, fromCycle]);
+  assert.equal(logs.filter((l) => /Metadata embedded/.test(l)).length, 1);
+  assert.deepEqual(client.calls.scan, ['e']);
+});
+
+test('the completion line shows before and after file size', async () => {
+  const before = { updatedAt: 1, metadata: {}, files: [{ path: '/x/a.m4b', codec: 'aac', bitrateKbps: 128, sizeBytes: 400 * MB, metaTags: {} }] };
+  const { converter, client, logs } = setup({ single: [item('s')], details: { s: before } }, capConfig);
+  await converter.runCycle();
+  client.getItemDetails = async () => ({ updatedAt: 2, metadata: {}, files: [{ path: '/x/a.m4b', codec: 'aac', bitrateKbps: 64, sizeBytes: 200 * MB, metaTags: {} }] });
+  await converter.handleTaskFinished('s', {});
+  assert.ok(logs.includes(
+    '[Audiobooks lib] Conversion completed: Book s (1 file(s), aac @ 128k -> aac @ 64k), 400.0 MB -> 200.0 MB, 50% smaller',
+  ));
+});
+
+test('the completion line leaves sizes out when Audiobookshelf has none', async () => {
+  const { converter, client, logs } = setup({ single: [item('s')], details: { s: staleSingle(1) } }, capConfig);
+  await converter.runCycle();
+  client.getItemDetails = async () => encodedDetails();
+  await converter.handleTaskFinished('s', {});
+  assert.ok(logs.includes('[Audiobooks lib] Conversion completed: Book s (1 file(s), aac @ 126k -> aac @ 64k)'));
+});
+
+test('one summary line once the last pending job of a batch finishes', async () => {
+  const big = (id, kbps, size) => ({ updatedAt: 1, metadata: {}, files: [{ path: `/x/${id}.m4b`, codec: 'aac', bitrateKbps: kbps, sizeBytes: size, metaTags: {} }] });
+  const { converter, client, logs } = setup(
+    { single: [item('a'), item('b'), item('e')], details: { a: big('a', 128, 300 * MB), b: big('b', 128, 100 * MB), e: untaggedM4b() } },
+    { ...capConfig, embedMetadata: true },
+  );
+  await converter.runCycle();
+  assert.deepEqual(client.calls.encode.map((c) => c.id), ['a', 'b']);
+  assert.deepEqual(client.calls.embed, ['e']);
+  assert.equal(logs.some((l) => /All work finished/.test(l)), false);
+
+  const done = { a: big('a', 64, 150 * MB), b: big('b', 64, 50 * MB), e: untaggedM4b('New') };
+  client.getItemDetails = async (id) => done[id];
+  assert.equal(await converter.handleTaskFinished('e', {}), false);
+  assert.equal(await converter.handleTaskFinished('a', {}), false);
+  assert.equal(logs.some((l) => /All work finished/.test(l)), false);
+  assert.equal(await converter.handleTaskFinished('b', {}), true);
+  assert.equal(logs.at(-1), 'All work finished: 2 converted (400.0 MB -> 200.0 MB, 50% smaller), 1 metadata embed(s), 0 failed');
+
+  // Nothing new to do: an idle cycle logs no second summary
+  client.listItems = async () => [];
+  await converter.runCycle();
+  assert.equal(logs.filter((l) => /All work finished/.test(l)).length, 1);
+});
+
+test('a batch resolved by the cycle is summarised at the end of that cycle; failures are counted', async () => {
+  const { converter, client, logs } = setup({ multi: [item('a')], details: { a: mp3s(2) } });
+  await converter.runCycle();
+  // Still two files: the encode failed
+  client.listItems = async () => [];
+  await converter.runCycle();
+  const summaryAt = logs.findIndex((l) => /All work finished/.test(l));
+  assert.equal(logs[summaryAt], 'All work finished: 1 failed');
+  assert.ok(summaryAt > logs.findLastIndex((l) => /Conversion cycle complete/.test(l)));
+});
+
+test('one conversion without sizes drops the size total from the summary', async () => {
+  const sized = { updatedAt: 1, metadata: {}, files: [{ path: '/x/a.m4b', codec: 'aac', bitrateKbps: 128, sizeBytes: 300 * MB, metaTags: {} }] };
+  const { converter, client, logs } = setup({ single: [item('a'), item('s')], details: { a: sized, s: staleSingle(1) } }, capConfig);
+  await converter.runCycle();
+  client.getItemDetails = async (id) => (id === 'a'
+    ? { updatedAt: 2, metadata: {}, files: [{ path: '/x/a.m4b', codec: 'aac', bitrateKbps: 64, sizeBytes: 150 * MB, metaTags: {} }] }
+    : encodedDetails());
+  await converter.handleTaskFinished('a', {});
+  await converter.handleTaskFinished('s', {});
+  assert.equal(logs.at(-1), 'All work finished: 2 converted, 0 failed');
 });

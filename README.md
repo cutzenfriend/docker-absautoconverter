@@ -86,16 +86,18 @@ The file is written atomically (temp file, then rename). If it is ever unreadabl
 With `CONVERSION_LOG_PATH`, each completed encode appends one line:
 
 ```json
-{"type":"encode","title":"My Audiobook","itemId":"li_abc123","startedAt":"2026-07-13T10:20:00.000Z","finishedAt":"2026-07-13T11:20:00.000Z","requestedBitrate":"64k","bitrateMatched":true,"before":{"fileCount":12,"path":"/audiobooks/Author/My Audiobook","codec":"mp3","bitrate":"128k","channels":2},"after":{"fileCount":1,"path":"/audiobooks/Author/My Audiobook/My Audiobook.m4b","codec":"aac","bitrate":"64k","channels":2}}
+{"type":"encode","title":"My Audiobook","itemId":"li_abc123","startedAt":"2026-07-13T10:20:00.000Z","finishedAt":"2026-07-13T11:20:00.000Z","requestedBitrate":"64k","bitrateMatched":true,"before":{"fileCount":12,"path":"/audiobooks/Author/My Audiobook","codec":"mp3","bitrate":"128k","sizeBytes":412316860,"channels":2},"after":{"fileCount":1,"path":"/audiobooks/Author/My Audiobook/My Audiobook.m4b","codec":"aac","bitrate":"64k","sizeBytes":206158430,"channels":2}}
 ```
 
 - `bitrateMatched` is `true` when the result is within 10% (and at least 8 kbps) of the requested bitrate.
+- `sizeBytes` is the total size of the item's audio files as Audiobookshelf reports it, or `null` if any file's size is unknown.
 - Embeds are logged with `"type":"embed-metadata"` and `updatedFields`.
-- Outcomes are detected on the cycle after the task ends. Before judging an encode, the converter asks Audiobookshelf to rescan the item: ABS writes the new m4b over the original in place without rescanning, so its stored bitrate can otherwise still describe the old file. Pending outcomes are kept in memory, so a restart in the middle of an encode loses that one entry.
+- With `LOG_PROGRESS=true`, outcomes are checked as soon as Audiobookshelf reports the task finished; otherwise on the cycle after the task ends. Before judging an encode, the converter asks Audiobookshelf to rescan the item: ABS writes the new m4b over the original in place without rescanning, so its stored bitrate can otherwise still describe the old file. Pending outcomes are kept in memory, so a restart in the middle of an encode loses that one entry.
 
 ## Single-file books
 
 - Multi-file books always get slots first; single-file conversions use whatever slots are left.
+- `MAX_PARALLEL_CONVERSIONS` counts only encodes (Audiobookshelf's running encode tasks plus those this converter starts). Metadata embeds don't use slots: at most `MAX_PENDING_EMBEDS` are queued at once, and Audiobookshelf runs them one at a time.
 - At most `SINGLE_FILE_CHECK_BUDGET` books are inspected per cycle. Books that need nothing are cached until they change in Audiobookshelf.
 - Without `SCAN_CACHE_PATH` that cache is in memory, so every restart (including `AutoUpdate` image pulls) re-inspects the library from the start. With it, the cache is saved once per cycle (atomically, like the failure file) and loaded at startup.
 - The cache file records a fingerprint of `BITRATE`, `BITRATE_CAP`, `CODEC`, `CONVERT_SINGLE_FILES`, `CONVERT_NON_M4B`, `EMBED_METADATA` and `DO_NOT_MERGE_M4B`. If any of these change, the cache is discarded at startup and every book is checked again. Deleting the file has the same effect.
@@ -117,16 +119,32 @@ Log lines about a library are prefixed with its name and the first 8 characters 
 
 ## Progress
 
-Audiobookshelf doesn't include progress in its task list. It pushes `task_progress` and `task_finished` events over Socket.IO to admin users. With `LOG_PROGRESS=true` (the default), the converter keeps that connection open and logs four lines for each book it starts:
+Audiobookshelf doesn't include progress in its task list. It pushes `task_progress` and `task_finished` events over Socket.IO to admin users. With `LOG_PROGRESS=true` (the default), the converter keeps that connection open and logs four lines for each conversion or metadata embed it starts:
 
 ```
-[Audiobooks ed02e785] Starting single-file conversion: Dracula (aac @ 126k -> m4b @ 64k)
+[Audiobooks ed02e785] Starting single-file conversion: Dracula (aac @ 196k -> m4b @ 64k)
 [Audiobooks ed02e785] Encoding: Dracula ███░░░░░░░ 33%
 [Audiobooks ed02e785] Encoding: Dracula ███████░░░ 66%
-[Audiobooks ed02e785] Conversion completed: Dracula (1 file(s), aac @ 126k -> aac @ 64k)
+[Audiobooks ed02e785] Conversion completed: Dracula (1 file(s), aac @ 196k -> aac @ 65k), 548.2 MB -> 182.0 MB, 67% smaller
+
+[Audiobooks ed02e785] Starting metadata embed: Crown of Midnight (differs in: title, album)
+[Audiobooks ed02e785] Embedding metadata: Crown of Midnight ███░░░░░░░ 33%
+[Audiobooks ed02e785] Embedding metadata: Crown of Midnight ███████░░░ 66%
+[Audiobooks ed02e785] Metadata embedded: Crown of Midnight (updated: title, album)
 ```
 
-The completion line is written as soon as Audiobookshelf reports the task finished, along with the `CONVERSION_LOG_PATH` entry, instead of on the next cycle. If Audiobookshelf reports the task as failed, its reason is logged and the failure counts as usual. With `LOG_PROGRESS=false`, there are no progress lines and completions are reported on the next cycle.
+The completion line is written as soon as Audiobookshelf reports the task finished, along with the `CONVERSION_LOG_PATH` entry, instead of on the next cycle. For an embed, the item is rescanned and its tags compared first, so "Metadata embedded" means the new tags were read back. If Audiobookshelf reports the task as failed, its reason is logged and the failure counts as usual. With `LOG_PROGRESS=false`, there are no progress lines and completions are reported on the next cycle.
+
+The size change on a completion line is left out when Audiobookshelf doesn't report a file size.
+
+When the last conversion or embed in flight finishes, one summary line covers everything started since the converter was last idle, followed by the next scheduled run:
+
+```
+All work finished: 5 converted (2.1 GB -> 1.0 GB, 52% smaller), 5 metadata embed(s), 0 failed
+Next run: 2026-12-01 18:17:00
+```
+
+The total size is left out if any conversion in the batch had no size. `Next run` is also logged after every cycle.
 
 Container logs aren't a terminal, so each step is a new line, not a bar redrawn in place. If the API key's user isn't an admin, the socket login is rejected: a warning is logged once, and progress is turned off while conversions carry on. Connection drops are logged once and retried in the background. A `DOMAIN` with a sub-path (`https://host/audiobookshelf`) connects to `/audiobookshelf/socket.io`.
 

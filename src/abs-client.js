@@ -127,6 +127,7 @@ class AbsClient {
         path: (f.metadata && (f.metadata.path || f.metadata.filename)) || null,
         codec: f.codec || null,
         ...fileBitrateKbps(f),
+        sizeBytes: (f.metadata && f.metadata.size > 0) ? f.metadata.size : null,
         channels: f.channels || null,
         metaTags: f.metaTags || {},
       })),

@@ -3,14 +3,20 @@
 const pad = (n) => String(n).padStart(2, '0');
 
 /**
- * Write a line to stdout prefixed with a local-time timestamp
- * (`YYYY-MM-DD HH:MM:SS`, honouring the container's TZ).
+ * Local-time timestamp `YYYY-MM-DD HH:MM:SS`, honouring the container's TZ.
+ * @param {Date} date
+ * @returns {string}
+ */
+function formatTimestamp(date) {
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+/**
+ * Write a line to stdout prefixed with a local-time timestamp.
  * @param {string} message
  */
 function log(message) {
-  const now = new Date();
-  const timestamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
-  console.log(`[${timestamp}] ${message}`);
+  console.log(`[${formatTimestamp(new Date())}] ${message}`);
 }
 
 const MAX_BODY_CHARS = 200;
@@ -50,4 +56,4 @@ function isClientError(error) {
   return typeof status === 'number' && status >= 400 && status < 500;
 }
 
-module.exports = { log, describeError, isClientError };
+module.exports = { log, formatTimestamp, describeError, isClientError };

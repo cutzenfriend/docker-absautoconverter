@@ -173,3 +173,21 @@ is done, instead of a line every 10% and a completion line one cron cycle
 | `Converter.handleTaskFinished()` | Resolves the encode outcome immediately (rescan, judge, "Conversion completed", conversion log, cache flush). Logs ABS's error text when the task failed. Embeds and unknown items are left to the cycle |
 | Race | `pending.resolving` is set before the first await of `checkEncodeOutcome`; `processPending` skips items that are resolving or were resolved since its snapshot, so a completion is logged exactly once |
 | `index.js` | Wires `onFinished`, ignored during shutdown |
+
+## Embed completion, file sizes, batch summary
+
+**Problem.** Embeds logged 33% and 66% but never finished: `handleTaskFinished`
+returned early for embeds, so "Metadata embedded" waited for the next cron
+cycle (6 h), and a restart before then lost it. There was also no summary
+when a batch of work ended and no hint of when the next cycle runs.
+
+| Piece | Change |
+|-------|--------|
+| `Converter.handleTaskFinished` | Resolves embeds as well as encodes (`checkEmbedOutcome`: rescan, compare tags, log, conversion log). ABS's failure reason is logged for both |
+| `checkEmbedOutcome` | Wrapped with the `pending.resolving` guard like `checkEncodeOutcome`; `processPending` now skips any resolving item, embeds included, so a completion is logged once |
+| `AbsClient.getItemDetails` | Keeps `metadata.size` as `sizeBytes` |
+| `media` | `totalSizeBytes` (null unless every size is known), `formatBytes` (1024-based), `describeSizeChange`; `summarizeAudioFiles` gains `sizeBytes` (also lands in the conversion log) |
+| Completion line | `…, 548.2 MB -> 182.0 MB, 67% smaller`; omitted when a size is unknown |
+| Batch summary | `recordOutcome` replaces the bare `pending.delete` calls and tallies converted / embedded / failed / unknown plus sizes. `maybeFinishBatch` logs `All work finished: …` once `pending` is empty, deferred to the end of a running cycle so work the cycle starts joins the same batch |
+| `index.js` | `Next run: <local time>` (node-cron `getNextRun()`) after every cycle and after a summary triggered by `task_finished` |
+| `describeConfig` | `MAX_PARALLEL_CONVERSIONS` says it counts encodes only; `MAX_PENDING_EMBEDS` is printed |

@@ -8,7 +8,7 @@ const { FailureTracker } = require('./src/failures');
 const { ScanCache, scanFingerprint } = require('./src/scan-cache');
 const { ProgressFeed } = require('./src/progress-feed');
 const { Converter } = require('./src/converter');
-const { log, describeError } = require('./src/log');
+const { log, formatTimestamp, describeError } = require('./src/log');
 
 const HEARTBEAT_INTERVAL_MS = 30 * 1000;
 const SHUTDOWN_GRACE_MS = 20 * 1000;
@@ -39,11 +39,13 @@ const progressFeed = config.logProgress
     token: config.token,
     log,
     onProgress: (itemId, pct) => converter.reportProgress(itemId, pct),
-    // Resolve a finished encode right away so its completion line isn't
-    // deferred to the next cron cycle
+    // Resolve a finished encode or embed right away so its completion line
+    // isn't deferred to the next cron cycle; after the batch summary, say
+    // when the next cycle runs
     onFinished: (itemId, finishedTask) => {
       if (shuttingDown) return;
       converter.handleTaskFinished(itemId, finishedTask)
+        .then((batchDone) => { if (batchDone) logNextRun(); })
         .catch((error) => log(`Error checking finished task for item ${itemId}: ${describeError(error)}`));
     },
   })
@@ -70,6 +72,7 @@ function runCycle(reason) {
   cycleStartedAt = new Date();
   currentCycle = converter.runCycle()
     .catch((error) => log(`Unhandled error in conversion cycle: ${describeError(error)}`))
+    .then(logNextRun)
     .finally(() => {
       cycleStartedAt = null;
       currentCycle = null;
@@ -100,6 +103,13 @@ const heartbeat = setInterval(writeHeartbeat, HEARTBEAT_INTERVAL_MS);
 
 const task = cron.schedule(config.cronSetting, () => runCycle('scheduled'), { name: 'abs-autoconverter', noOverlap: true });
 log('Scheduler started');
+
+/** Log when the next scheduled cycle runs (local time, same format as log lines). */
+function logNextRun() {
+  if (shuttingDown) return;
+  const next = task.getNextRun();
+  if (next) log(`Next run: ${formatTimestamp(next)}`);
+}
 if (config.runOnStart) runCycle('startup');
 
 /**
