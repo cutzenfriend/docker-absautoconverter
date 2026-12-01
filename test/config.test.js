@@ -82,3 +82,9 @@ test('SCAN_CACHE_PATH is read and described', () => {
   assert.equal(config.scanCachePath, '/data/scan-cache.json');
   assert.ok(describeConfig(config).includes('SCAN_CACHE_PATH: /data/scan-cache.json'));
 });
+
+test('LOG_PROGRESS defaults to on and can be disabled', () => {
+  assert.equal(loadConfig(base).config.logProgress, true);
+  assert.equal(loadConfig({ ...base, LOG_PROGRESS: 'false' }).config.logProgress, false);
+  assert.throws(() => loadConfig({ ...base, LOG_PROGRESS: 'sometimes' }), /LOG_PROGRESS/);
+});

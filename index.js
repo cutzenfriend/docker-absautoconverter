@@ -6,6 +6,7 @@ const { loadConfig, describeConfig, ConfigError } = require('./src/config');
 const { AbsClient } = require('./src/abs-client');
 const { FailureTracker } = require('./src/failures');
 const { ScanCache, scanFingerprint } = require('./src/scan-cache');
+const { ProgressFeed } = require('./src/progress-feed');
 const { Converter } = require('./src/converter');
 const { log, describeError } = require('./src/log');
 
@@ -31,6 +32,11 @@ failures.load();
 const scanCache = new ScanCache({ path: config.scanCachePath, fingerprint: scanFingerprint(config), log });
 scanCache.load();
 const converter = new Converter({ config, client: new AbsClient(config), failures, scanCache, log });
+
+const progressFeed = config.logProgress
+  ? new ProgressFeed({ domain: config.domain, token: config.token, log, onProgress: (itemId, pct) => converter.reportProgress(itemId, pct) })
+  : null;
+if (progressFeed) progressFeed.start();
 
 /** Start time of the running cycle, or null when idle. */
 let cycleStartedAt = null;
@@ -96,6 +102,7 @@ async function shutdown(signal) {
   log(`${signal} received, shutting down`);
   task.stop();
   clearInterval(heartbeat);
+  if (progressFeed) progressFeed.stop();
   if (currentCycle) {
     const timeout = new Promise((resolve) => setTimeout(resolve, SHUTDOWN_GRACE_MS).unref());
     await Promise.race([currentCycle, timeout]);

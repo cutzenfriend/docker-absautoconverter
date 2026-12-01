@@ -127,6 +127,7 @@ function loadConfig(env, { readFile = (p) => fs.readFileSync(p, 'utf8') } = {}) 
     scanCachePath: path('SCAN_CACHE_PATH'),
     conversionLogPath: path('CONVERSION_LOG_PATH'),
     embedMetadata: bool('EMBED_METADATA'),
+    logProgress: raw('LOG_PROGRESS') === '' ? true : bool('LOG_PROGRESS'),
     convertSingleFiles,
     convertNonM4b: bool('CONVERT_NON_M4B'),
     doNotMergeM4b: bool('DO_NOT_MERGE_M4B'),
@@ -164,6 +165,7 @@ function describeConfig(config) {
     `CONVERSION_LOG_PATH: ${config.conversionLogPath || 'not set (results only in container log)'}`,
     `CONVERT_SINGLE_FILES: ${onOff(config.convertSingleFiles)}, CONVERT_NON_M4B: ${onOff(config.convertNonM4b)}, EMBED_METADATA: ${onOff(config.embedMetadata)}, DO_NOT_MERGE_M4B: ${onOff(config.doNotMergeM4b)}`,
     `HTTP_TIMEOUT_MS: ${config.httpTimeoutMs}`,
+    `LOG_PROGRESS: ${onOff(config.logProgress)}`,
     `SINGLE_FILE_CHECK_BUDGET: ${config.singleFileCheckBudget}`,
   ];
 }

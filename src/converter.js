@@ -8,6 +8,20 @@ const { ScanCache, SINGLE_FILE, SKIPPED_M4B, ENCODED } = require('./scan-cache')
 
 /** Give up on determining an outcome after this many failed checks */
 const MAX_OUTCOME_CHECKS = 3;
+/** Characters of a library ID shown in log labels */
+const LIBRARY_ID_CHARS = 8;
+/** Progress is logged each time a book crosses a multiple of this (percent) */
+const PROGRESS_STEP = 10;
+const BAR_CELLS = 10;
+
+/**
+ * Text progress bar, e.g. "███████░░░ 70%".
+ * @param {number} percent 0-100
+ */
+function progressBar(percent) {
+  const filled = Math.round((percent / 100) * BAR_CELLS);
+  return `${'█'.repeat(filled)}${'░'.repeat(BAR_CELLS - filled)} ${percent}%`;
+}
 
 /**
  * Runs conversion cycles against Audiobookshelf.
@@ -39,6 +53,9 @@ class Converter {
      * → updatedAt at that time; items this converter encoded → requested kbps
      */
     this.scanCache = scanCache || new ScanCache({ path: null, fingerprint: '', log });
+    /** libraryId → display label; filled by resolveLibraryLabels() */
+    this.libraryLabels = new Map();
+    this.libraryLabelsResolved = false;
   }
 
   /** Run one full cycle, then persist scan results. Never throws for expected API errors. */
@@ -51,6 +68,7 @@ class Converter {
   }
 
   async runCycleSteps() {
+    await this.resolveLibraryLabels();
     let tasks;
     try {
       tasks = await this.client.getTasks();
@@ -83,6 +101,67 @@ class Converter {
     this.log(`Conversion cycle complete: ${started} conversion(s)${embedText} started`);
   }
 
+  // ---------------------------------------------------------------- libraries
+
+  /**
+   * Look up library names once so log lines can say which library they are
+   * about. A failed lookup falls back to short IDs and is retried next cycle.
+   */
+  async resolveLibraryLabels() {
+    if (this.libraryLabelsResolved) return;
+    let libraries;
+    try {
+      libraries = await this.client.listLibraries();
+    } catch (error) {
+      this.log(`Could not read library names (${describeError(error)}), using library IDs in log lines`);
+      return;
+    }
+    this.libraryLabelsResolved = true;
+    const names = new Map(libraries.map((l) => [l.id, l.name]));
+    for (const libraryId of this.config.libraryIds) {
+      const shortId = libraryId.slice(0, LIBRARY_ID_CHARS);
+      const name = names.get(libraryId);
+      this.libraryLabels.set(libraryId, name ? `${name} ${shortId}` : shortId);
+      if (!names.has(libraryId)) {
+        this.log(`WARNING: library ${libraryId} was not found, or this API key can't access it; check LIBRARY_ID`);
+      }
+    }
+    this.log(`Libraries: ${this.config.libraryIds.map((id) => `[${this.libraryLabel(id)}]`).join(', ')}`);
+  }
+
+  /** Display label for a library, e.g. "Audiobooks ed02e785". */
+  libraryLabel(libraryId) {
+    return this.libraryLabels.get(libraryId) || String(libraryId || '?').slice(0, LIBRARY_ID_CHARS);
+  }
+
+  /**
+   * Logger that prefixes every line with the library label.
+   * @param {string} libraryId
+   * @returns {(msg: string) => void}
+   */
+  logFor(libraryId) {
+    const prefix = `[${this.libraryLabel(libraryId)}]`;
+    return (message) => this.log(`${prefix} ${message}`);
+  }
+
+  // ---------------------------------------------------------------- progress
+
+  /**
+   * Live progress from Audiobookshelf (task_progress). Only books this
+   * converter started are reported, once per PROGRESS_STEP crossed.
+   * @param {string} itemId
+   * @param {number} progress 0-100
+   */
+  reportProgress(itemId, progress) {
+    const pending = this.pending.get(itemId);
+    if (!pending || typeof progress !== 'number' || !Number.isFinite(progress)) return;
+    const step = Math.min(100, Math.floor(progress / PROGRESS_STEP) * PROGRESS_STEP);
+    if (step <= (pending.progressStep || 0)) return;
+    pending.progressStep = step;
+    const what = pending.embed ? 'Embedding metadata' : 'Encoding';
+    this.logFor(pending.libraryId)(`${what}: ${pending.title} ${progressBar(step)}`);
+  }
+
   /** True if the item has a running/queued task or an unresolved outcome. */
   isBusy(itemId, tasks) {
     return tasks.activeItemIds.has(itemId) || tasks.embedBusyItemIds.has(itemId) || this.pending.has(itemId);
@@ -94,7 +173,7 @@ class Converter {
   retryOutcomeCheck(itemId, pending, what) {
     pending.checkAttempts = (pending.checkAttempts || 0) + 1;
     if (pending.checkAttempts >= MAX_OUTCOME_CHECKS) {
-      this.log(`Warning: could not determine ${what} outcome for "${pending.title}", giving up`);
+      this.logFor(pending.libraryId)(`Warning: could not determine ${what} outcome for "${pending.title}", giving up`);
       this.pending.delete(itemId);
     }
   }
@@ -116,14 +195,14 @@ class Converter {
     try {
       details = await this.client.getItemDetails(itemId);
     } catch (error) {
-      this.log(`Warning: failed to fetch "${pending.title}" to check its conversion: ${describeError(error)}`);
+      this.logFor(pending.libraryId)(`Warning: failed to fetch "${pending.title}" to check its conversion: ${describeError(error)}`);
       this.retryOutcomeCheck(itemId, pending, 'conversion');
       return;
     }
 
     const files = details.files;
     if (files.length === 0) {
-      this.log(`Warning: "${pending.title}" has no audio files anymore, cannot determine conversion outcome`);
+      this.logFor(pending.libraryId)(`Warning: "${pending.title}" has no audio files anymore, cannot determine conversion outcome`);
       this.pending.delete(itemId);
       return;
     }
@@ -133,9 +212,9 @@ class Converter {
       const after = media.summarizeAudioFiles(files);
       const before = pending.before;
       const beforeText = before ? `${before.fileCount} file(s), ${before.codec || '?'} @ ${before.bitrate || '?'}` : 'unknown source';
-      this.log(`Conversion completed: ${pending.title} (${beforeText} -> ${after.codec || '?'} @ ${after.bitrate || '?'})`);
+      this.logFor(pending.libraryId)(`Conversion completed: ${pending.title} (${beforeText} -> ${after.codec || '?'} @ ${after.bitrate || '?'})`);
       if (bitrateMatched === false) {
-        this.log(`WARNING: "${pending.title}" was encoded at ${after.bitrate} but ${pending.requestedKbps}k was requested`);
+        this.logFor(pending.libraryId)(`WARNING: "${pending.title}" was encoded at ${after.bitrate} but ${pending.requestedKbps}k was requested`);
       }
       // The converted file is a new state; let the single-file scan look again
       this.scanCache.delete(SINGLE_FILE, itemId);
@@ -167,7 +246,7 @@ class Converter {
       await this.client.scanItem(itemId);
       details = await this.client.getItemDetails(itemId);
     } catch (error) {
-      this.log(`Warning: failed to verify metadata embed for "${pending.title}": ${describeError(error)}`);
+      this.logFor(pending.libraryId)(`Warning: failed to verify metadata embed for "${pending.title}": ${describeError(error)}`);
       this.retryOutcomeCheck(itemId, pending, 'metadata embed');
       return;
     }
@@ -178,7 +257,7 @@ class Converter {
 
     const remaining = media.getMetadataDifferences(details.metadata, details.files[0].metaTags);
     if (remaining.length === 0) {
-      this.log(`Metadata embedded: ${pending.title} (updated: ${pending.differences.join(', ')})`);
+      this.logFor(pending.libraryId)(`Metadata embedded: ${pending.title} (updated: ${pending.differences.join(', ')})`);
       this.scanCache.set(SINGLE_FILE, itemId, details.updatedAt);
       this.failures.clear(itemId);
       this.writeConversionLog({
@@ -190,7 +269,7 @@ class Converter {
         updatedFields: pending.differences,
       });
     } else {
-      this.log(`Metadata embed for "${pending.title}" did not apply, still differs in: ${remaining.join(', ')}`);
+      this.logFor(pending.libraryId)(`Metadata embed for "${pending.title}" did not apply, still differs in: ${remaining.join(', ')}`);
       this.failures.record(itemId, pending.title, pending.metadataKey, 'Metadata embed');
     }
     this.pending.delete(itemId);
@@ -217,15 +296,16 @@ class Converter {
    * A failed outcome removes the record again.
    * @returns {Promise<boolean>} whether the encode was started
    */
-  async startEncode(item, kbps, files, singleFile) {
+  async startEncode(libraryId, item, kbps, files, singleFile) {
     try {
       await this.client.encodeM4b(item.id, kbps, this.config.codec);
     } catch (error) {
-      this.log(`Error starting conversion for "${item.title}": ${describeError(error)}`);
+      this.logFor(libraryId)(`Error starting conversion for "${item.title}": ${describeError(error)}`);
       if (isClientError(error)) this.failures.record(item.id, item.title, item.metadataKey, 'Starting conversion');
       return false;
     }
     this.pending.set(item.id, {
+      libraryId,
       title: item.title,
       metadataKey: item.metadataKey,
       startedAt: new Date().toISOString(),
@@ -238,15 +318,16 @@ class Converter {
   }
 
   /** @returns {Promise<boolean>} whether the embed was queued */
-  async startEmbed(item, differences) {
+  async startEmbed(libraryId, item, differences) {
     try {
       await this.client.embedMetadata(item.id);
     } catch (error) {
-      this.log(`Error starting metadata embed for "${item.title}": ${describeError(error)}`);
+      this.logFor(libraryId)(`Error starting metadata embed for "${item.title}": ${describeError(error)}`);
       if (isClientError(error)) this.failures.record(item.id, item.title, item.metadataKey, 'Starting metadata embed');
       return false;
     }
     this.pending.set(item.id, {
+      libraryId,
       title: item.title,
       metadataKey: item.metadataKey,
       startedAt: new Date().toISOString(),
@@ -265,19 +346,20 @@ class Converter {
    */
   async processMultiFile(slots, tasks) {
     let started = 0;
-    let busy = 0;
-    let blocked = 0;
 
     for (const libraryId of this.config.libraryIds) {
+      const log = this.logFor(libraryId);
+      let busy = 0;
+      let blocked = 0;
       for (let page = 0; slots > 0; page++) {
         let items;
         try {
           items = await this.client.listItems(libraryId, 'multi', page);
         } catch (error) {
-          this.log(`Error fetching multi-file items from library ${libraryId}: ${describeError(error)}`);
+          log(`Error fetching multi-file items: ${describeError(error)}`);
           break;
         }
-        if (page === 0 && items.length === 0) this.log(`No multi-file audiobooks in library ${libraryId}`);
+        if (page === 0 && items.length === 0) log('No multi-file audiobooks');
 
         for (const item of items) {
           if (slots <= 0) break;
@@ -289,21 +371,21 @@ class Converter {
           try {
             details = await this.client.getItemDetails(item.id);
           } catch (error) {
-            this.log(`Warning: failed to fetch "${item.title}", retrying next cycle: ${describeError(error)}`);
+            log(`Warning: failed to fetch "${item.title}", retrying next cycle: ${describeError(error)}`);
             continue;
           }
           const files = details.files;
 
           if (this.config.doNotMergeM4b && files.some((f) => media.isM4bPath(f.path))) {
-            this.log(`Skipping (contains an m4b file): ${item.title}`);
+            log(`Skipping (contains an m4b file): ${item.title}`);
             this.scanCache.set(SKIPPED_M4B, item.id, item.updatedAt);
             continue;
           }
 
           const sourceKbps = media.sourceKbpsOf(files);
           const kbps = media.multiFileBitrate(this.config, sourceKbps);
-          this.log(`Starting conversion: ${item.title} (${files.length} files, source ${sourceKbps ? sourceKbps + 'k' : 'unknown'} -> m4b @ ${kbps}k)`);
-          if (await this.startEncode(item, kbps, files, false)) {
+          log(`Starting conversion: ${item.title} (${files.length} files, source ${sourceKbps ? sourceKbps + 'k' : 'unknown'} -> m4b @ ${kbps}k)`);
+          if (await this.startEncode(libraryId, item, kbps, files, false)) {
             slots--;
             started++;
           }
@@ -311,11 +393,10 @@ class Converter {
 
         if (items.length < PAGE_SIZE) break; // last page
       }
+      if (busy > 0) log(`Skipped ${busy} multi-file book(s) already converting or awaiting outcome`);
+      if (blocked > 0) log(`Skipped ${blocked} multi-file book(s) with too many failures (edit them in Audiobookshelf to retry)`);
       if (slots <= 0) break;
     }
-
-    if (busy > 0) this.log(`Skipped ${busy} multi-file book(s) already converting or awaiting outcome`);
-    if (blocked > 0) this.log(`Skipped ${blocked} multi-file book(s) with too many failures (edit them in Audiobookshelf to retry)`);
     return started;
   }
 
@@ -332,20 +413,23 @@ class Converter {
   async processSingleFile(slots, tasks) {
     const { config } = this;
     let budget = config.singleFileCheckBudget;
-    let started = 0;
-    let embedsStarted = 0;
-    let checked = 0;
+    let totalStarted = 0;
+    let totalEmbedsStarted = 0;
     let embedsInFlight = [...this.pending.values()].filter((p) => p.embed).length;
     const canEmbed = () => config.embedMetadata && embedsInFlight < config.maxPendingEmbeds;
     const hasCapacity = () => budget > 0 && (slots > 0 || canEmbed());
 
     for (const libraryId of config.libraryIds) {
+      const log = this.logFor(libraryId);
+      let started = 0;
+      let embedsStarted = 0;
+      let checked = 0;
       for (let page = 0; hasCapacity(); page++) {
         let items;
         try {
           items = await this.client.listItems(libraryId, 'single', page);
         } catch (error) {
-          this.log(`Error fetching single-file items from library ${libraryId}: ${describeError(error)}`);
+          log(`Error fetching single-file items: ${describeError(error)}`);
           break;
         }
 
@@ -354,7 +438,7 @@ class Converter {
           if (this.scanCache.isCurrent(SINGLE_FILE, item.id, item.updatedAt)) continue;
           if (this.isBusy(item.id, tasks)) continue;
           if (this.failures.isBlocked(item.id, item.metadataKey, item.title)) {
-            this.log(`Single-file skip: ${item.title} — too many failed attempts`);
+            log(`Single-file skip: ${item.title} — too many failed attempts`);
             this.scanCache.set(SINGLE_FILE, item.id, item.updatedAt);
             continue;
           }
@@ -365,12 +449,12 @@ class Converter {
           try {
             details = await this.client.getItemDetails(item.id);
           } catch (error) {
-            this.log(`Warning: failed to fetch "${item.title}", retrying next cycle: ${describeError(error)}`);
+            log(`Warning: failed to fetch "${item.title}", retrying next cycle: ${describeError(error)}`);
             continue;
           }
           const files = details.files;
           if (files.length !== 1) {
-            this.log(`Single-file skip: ${item.title} — item no longer has exactly one audio file`);
+            log(`Single-file skip: ${item.title} — item no longer has exactly one audio file`);
             this.scanCache.set(SINGLE_FILE, item.id, item.updatedAt);
             continue;
           }
@@ -383,8 +467,8 @@ class Converter {
           if (decision.convert) {
             if (slots <= 0) continue; // no free slot, pick it up next cycle
             const kbps = media.singleFileBitrate(config, file.bitrateKbps);
-            this.log(`Starting single-file conversion: ${item.title} (${codec} @ ${sourceText} -> m4b @ ${kbps}k)`);
-            if (await this.startEncode(item, kbps, files, true)) {
+            log(`Starting single-file conversion: ${item.title} (${codec} @ ${sourceText} -> m4b @ ${kbps}k)`);
+            if (await this.startEncode(libraryId, item, kbps, files, true)) {
               slots--;
               started++;
             }
@@ -396,13 +480,13 @@ class Converter {
             if (item.isFile) {
               // ABS can't rescan items stored directly in the library folder,
               // so the embed could never be verified
-              this.log(`Single-file skip: ${item.title} — metadata differs (${differences.join(', ')}) but the file is not in its own folder, so the embed can't be verified`);
+              log(`Single-file skip: ${item.title} — metadata differs (${differences.join(', ')}) but the file is not in its own folder, so the embed can't be verified`);
               this.scanCache.set(SINGLE_FILE, item.id, item.updatedAt);
               continue;
             }
             if (!canEmbed()) continue; // embed queue full, pick it up next cycle
-            this.log(`Starting metadata embed: ${item.title} (differs in: ${differences.join(', ')})`);
-            if (await this.startEmbed(item, differences)) {
+            log(`Starting metadata embed: ${item.title} (differs in: ${differences.join(', ')})`);
+            if (await this.startEmbed(libraryId, item, differences)) {
               embedsInFlight++;
               embedsStarted++;
             }
@@ -416,22 +500,24 @@ class Converter {
             reasons.push(file.bitrateKbps ? `within target ${decision.targetKbps}k (+10% tolerance)` : 'bitrate unknown');
           }
           if (config.embedMetadata) reasons.push('embedded tags match Audiobookshelf');
-          this.log(`Single-file skip: ${item.title} (${codec} @ ${sourceText}) — ${reasons.join(', ') || 'no single-file option applies'}, nothing to do`);
+          log(`Single-file skip: ${item.title} (${codec} @ ${sourceText}) — ${reasons.join(', ') || 'no single-file option applies'}, nothing to do`);
           this.scanCache.set(SINGLE_FILE, item.id, item.updatedAt);
         }
 
         if (items.length < PAGE_SIZE) break; // last page
       }
+
+      // Books checked in earlier cycles are cached, so a quiet cycle after the
+      // initial scan is expected
+      if (checked > 0 || started > 0 || embedsStarted > 0) {
+        const embedText = config.embedMetadata ? `, ${embedsStarted} metadata embed(s)` : '';
+        log(`Single-file scan: checked ${checked} book(s) this cycle, started ${started} conversion(s)${embedText}`);
+      }
+      totalStarted += started;
+      totalEmbedsStarted += embedsStarted;
       if (!hasCapacity()) break;
     }
-
-    // Books checked in earlier cycles are cached, so a quiet cycle after the
-    // initial scan is expected
-    if (checked > 0 || started > 0 || embedsStarted > 0) {
-      const embedText = config.embedMetadata ? `, ${embedsStarted} metadata embed(s)` : '';
-      this.log(`Single-file scan: checked ${checked} book(s) this cycle, started ${started} conversion(s)${embedText}`);
-    }
-    return { started, embedsStarted };
+    return { started: totalStarted, embedsStarted: totalEmbedsStarted };
   }
 }
 
@@ -450,4 +536,4 @@ function describeSourceBitrate(file) {
   return `${bitrateKbps}k`;
 }
 
-module.exports = { Converter, MAX_OUTCOME_CHECKS, describeSourceBitrate };
+module.exports = { Converter, MAX_OUTCOME_CHECKS, describeSourceBitrate, progressBar };

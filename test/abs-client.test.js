@@ -89,3 +89,10 @@ test('getItemDetails reports the effective bitrate', async () => {
   assert.equal(details.files[0].bitrateKbps, 66);
   assert.equal(details.files[0].reportedKbps, 126);
 });
+
+test('listLibraries returns id and name only', async () => {
+  const { http, requests } = recordingHttp({ libraries: [{ id: 'l1', name: 'Audiobooks', folders: [] }, { id: 'l2' }, null] });
+  const client = new AbsClient({}, http);
+  assert.deepEqual(await client.listLibraries(), [{ id: 'l1', name: 'Audiobooks' }, { id: 'l2', name: '' }]);
+  assert.equal(requests[0].url, 'https://abs.example.com/api/libraries');
+});

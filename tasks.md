@@ -36,3 +36,16 @@
 - [x] converter records/clears `encoded`, logs reported vs effective bitrate + regression tests
 - [x] README: document the guard and the size-based check
 - [x] lint + full test run
+
+## Encode progress, library labels, dependency refresh
+
+- [x] `AbsClient.listLibraries()` + test
+- [x] Library labels in `Converter` (resolve once, prefix per-library lines, `libraryId` on pending) + tests
+- [x] `Converter.reportProgress()` (10% steps, text bar) + tests
+- [x] `src/progress-feed.js` (socket.io auth, base path, auth_failed handling) + tests with a fake io
+- [x] `LOG_PROGRESS` config + describeConfig + test
+- [x] Wire feed into `index.js` (start, close on shutdown)
+- [x] Node 26 base image + CI; add socket.io-client
+- [x] README, quadlet/compose comments
+- [x] Verify: lint, tests, end-to-end against a mock ABS with Socket.IO
+- [x] Branch, push, open PR (stacked on #2)
