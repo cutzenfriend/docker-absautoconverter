@@ -1,0 +1,49 @@
+# Hardening plan
+
+This fork no longer tracks upstream (cutzenfriend/docker-absautoconverter). The
+goal is a smaller, safer, testable service with the same feature set.
+
+## Bug fixes
+
+| # | Problem | Fix |
+|---|---------|-----|
+| 1 | API token sent as `?token=` on encode requests (leaks into ABS / proxy logs) | All requests go through one axios client with `Authorization: Bearer`; query strings built with `URLSearchParams` |
+| 2 | No HTTP timeout; cycles can overlap and start duplicate encodes | `HTTP_TIMEOUT_MS` (default 30s) on the shared client; single-flight guard around every cycle (cron + `RUN_ON_START`) and `noOverlap` on the cron task |
+| 3 | Failed `encode-m4b` POST still consumed a slot, counted as "started", never recorded as a failure | Slots/counters only move on success; 4xx rejections count toward `MAX_CONVERSION_FAILURES` (network/5xx don't, so an ABS outage can't block books) |
+| 4 | Multi-file loop ignored `pendingConversions` and could re-encode an item whose outcome check is pending | Shared `isBusy()` check (active task, queued embed, or pending outcome) for both scans |
+| 5 | Persisted failures never reset, despite the log saying "fix metadata and restart" | Each failure entry stores a key of the item's metadata; editing the book in ABS changes the key and resets the count. Success clears the entry |
+| 6 | Failure file written non-atomically; corrupt file silently reset to zero | Write to temp file + `rename`; a corrupt file is moved aside to `*.corrupt-<ts>` and logged |
+| 7 | Config: exit code 0 on missing vars, NaN ints, unvalidated cron/bitrate/URL, trailing-slash DOMAIN | Pure `loadConfig()` validates everything, reports all errors at once, exits 1 |
+| 8 | Task list fetch failure fell back to the full slot count (could overload ABS) | Skip the cycle when the task list can't be read |
+| 9 | Multi-file scan used a fragile `limit=` window sized from blocked/skipped counts | Proper pagination (100/page) until slots are filled |
+| 10 | Errors logged as bare `error.message` | `describeError()` adds HTTP status and a trimmed response body |
+
+## Structure
+
+```
+index.js            entry: config, scheduling, signals, heartbeat
+healthcheck.js      container HEALTHCHECK
+src/config.js       env parsing/validation (pure)
+src/log.js          timestamped logger, error formatting
+src/abs-client.js   Audiobookshelf API wrapper
+src/failures.js     FailureTracker (persisted, atomic, auto-reset)
+src/media.js        pure helpers: bitrate choice, tag diff, outcome evaluation
+src/converter.js    Converter: one cycle = outcomes, multi-file, single-file
+test/*.test.js      node:test unit tests
+```
+
+## Packaging
+
+- `node:24-alpine`, non-root `node` user, `npm ci --omit=dev` from a committed lockfile
+- SIGTERM/SIGINT handling, HEALTHCHECK via heartbeat file in `/tmp`
+- `.dockerignore`, OCI labels
+- GitHub Actions: manual (`workflow_dispatch`) only, `linux/amd64` only, lint + test then push to GHCR
+- Dependabot for npm, Actions and the Docker base image
+- `docker-compose.yml` and a Podman Quadlet example pointing at the GHCR image
+- `TOKEN_FILE` for Podman/Docker secrets
+
+## New / changed env vars
+
+- `TOKEN_FILE`, `HTTP_TIMEOUT_MS`, `SINGLE_FILE_CHECK_BUDGET`, `MAX_PENDING_EMBEDS`, `HEALTH_MAX_CYCLE_MINUTES`
+- `TZ` no longer defaults to Europe/Berlin (container default UTC)
+- Booleans are strict: `true/1/yes/on` or `false/0/no/off`; anything else is a config error

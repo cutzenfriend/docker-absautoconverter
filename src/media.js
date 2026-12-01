@@ -1,0 +1,176 @@
+'use strict';
+
+/** Re-encode single files only when more than this far above target */
+const SINGLE_FILE_TOLERANCE = 1.1;
+/** Default when neither source nor target bitrate is known */
+const FALLBACK_KBPS = 128;
+
+/**
+ * Highest known bitrate across an item's audio files, in kbps.
+ * @param {Array<{ bitrateKbps: number | null }>} files
+ * @returns {number | null}
+ */
+function sourceKbpsOf(files) {
+  if (!files || files.length === 0) return null;
+  const max = Math.max(...files.map((f) => f.bitrateKbps || 0));
+  return max > 0 ? max : null;
+}
+
+/**
+ * Compact before/after description of an item's audio files.
+ * @param {Array<{ path: string | null, codec: string | null, bitrateKbps: number | null, channels: number | null }>} files
+ */
+function summarizeAudioFiles(files) {
+  if (!files || files.length === 0) return null;
+  const first = files[0];
+  const kbps = sourceKbpsOf(files);
+  return {
+    fileCount: files.length,
+    // For multi-file books log the containing folder, for single files the full path
+    path: files.length === 1 ? first.path : (first.path ? first.path.substring(0, first.path.lastIndexOf('/')) : null),
+    codec: first.codec,
+    bitrate: kbps ? `${kbps}k` : null,
+    channels: first.channels,
+  };
+}
+
+/** @param {string | null} path */
+const isM4bPath = (path) => (path || '').toLowerCase().endsWith('.m4b');
+
+/**
+ * Target bitrate used to decide whether a single file needs re-encoding:
+ * BITRATE_CAP if set, otherwise BITRATE (null for BITRATE=source).
+ * @param {{ bitrateCapKbps: number | null, bitrateKbps: number | null }} config
+ */
+function singleFileTargetKbps(config) {
+  return config.bitrateCapKbps || config.bitrateKbps || null;
+}
+
+/**
+ * Bitrate for a multi-file merge.
+ * - BITRATE_CAP: lower of source and cap (cap if source unknown)
+ * - BITRATE=source: source (128k if unknown)
+ * - otherwise: BITRATE
+ * @param {{ bitrateSource: boolean, bitrateKbps: number | null, bitrateCapKbps: number | null }} config
+ * @param {number | null} sourceKbps
+ * @returns {number}
+ */
+function multiFileBitrate(config, sourceKbps) {
+  if (config.bitrateCapKbps) return sourceKbps ? Math.min(sourceKbps, config.bitrateCapKbps) : config.bitrateCapKbps;
+  if (config.bitrateSource) return sourceKbps || FALLBACK_KBPS;
+  return config.bitrateKbps;
+}
+
+/**
+ * Bitrate for a single-file re-encode: never above the source, so nothing is
+ * upscaled; target (or 128k) when the source bitrate is unknown.
+ * @param {{ bitrateKbps: number | null, bitrateCapKbps: number | null }} config
+ * @param {number | null} sourceKbps
+ * @returns {number}
+ */
+function singleFileBitrate(config, sourceKbps) {
+  const target = singleFileTargetKbps(config);
+  if (sourceKbps) return target ? Math.min(sourceKbps, target) : sourceKbps;
+  return target || FALLBACK_KBPS;
+}
+
+/**
+ * Decide what to do with a single-file book.
+ * @param {object} config
+ * @param {{ path: string | null, bitrateKbps: number | null }} file
+ * @returns {{ convert: boolean, isM4b: boolean, targetKbps: number | null }}
+ */
+function singleFileDecision(config, file) {
+  const targetKbps = singleFileTargetKbps(config);
+  const sourceKbps = file.bitrateKbps || 0;
+  const isM4b = isM4bPath(file.path);
+  const wantsFormat = config.convertNonM4b && !isM4b;
+  const wantsBitrate = !!(config.convertSingleFiles && targetKbps && sourceKbps > targetKbps * SINGLE_FILE_TOLERANCE);
+  return { convert: wantsFormat || wantsBitrate, isM4b, targetKbps };
+}
+
+// Mirrors getFFMetadataObject() in Audiobookshelf: the tags ABS writes when
+// embedding metadata, keyed by the field its scanner reads them back into.
+const TAG_LABELS = {
+  tagTitle: 'title',
+  tagArtist: 'author',
+  tagAlbum: 'album',
+  tagComposer: 'narrator',
+  tagGenre: 'genre',
+  tagDate: 'year',
+  tagGrouping: 'series',
+};
+
+/** @param {object} metadata expanded ABS book metadata */
+function getExpectedTags(metadata) {
+  return {
+    tagTitle: metadata.title,
+    tagArtist: (metadata.authors || []).map((a) => a.name).join(', '),
+    tagAlbum: (metadata.title || '') + (metadata.subtitle ? `: ${metadata.subtitle}` : ''),
+    tagComposer: (metadata.narrators || []).join(', '),
+    tagGenre: (metadata.genres || []).join('; '),
+    tagDate: metadata.publishedYear,
+    tagGrouping: (metadata.series || []).map((s) => s.name + (s.sequence ? ` #${s.sequence}` : '')).join('; '),
+  };
+}
+
+/**
+ * Labels of fields whose embedded tag differs from ABS. ABS skips empty
+ * values instead of clearing the tag, so empty ABS fields are not compared.
+ * @param {object} metadata
+ * @param {Record<string, unknown>} metaTags
+ * @returns {string[]}
+ */
+function getMetadataDifferences(metadata, metaTags) {
+  const differences = [];
+  for (const [tag, expected] of Object.entries(getExpectedTags(metadata || {}))) {
+    const want = expected == null ? '' : String(expected).trim();
+    if (!want) continue;
+    const have = metaTags[tag] == null ? '' : String(metaTags[tag]).trim();
+    if (want !== have) differences.push(TAG_LABELS[tag]);
+  }
+  return differences;
+}
+
+/**
+ * Evaluate an encode once its task is no longer active.
+ * ABS drops finished tasks from /api/tasks, so success is read from the
+ * item's files: multi-file → exactly one file now; single-file → one m4b at
+ * or below the requested bitrate (+10%).
+ * @param {{ singleFile?: boolean, requestedKbps: number }} pending
+ * @param {Array<{ path: string | null, bitrateKbps: number | null }>} files
+ * @returns {{ succeeded: boolean, bitrateMatched: boolean | null }}
+ */
+function evaluateEncodeOutcome(pending, files) {
+  let succeeded;
+  if (pending.singleFile) {
+    const actual = (files[0] && files[0].bitrateKbps) || 0;
+    const path = (files[0] && files[0].path) || '';
+    const isM4b = path === '' || isM4bPath(path);
+    succeeded = files.length === 1 && isM4b && pending.requestedKbps > 0 && actual > 0
+      && actual <= pending.requestedKbps * SINGLE_FILE_TOLERANCE;
+  } else {
+    succeeded = files.length === 1;
+  }
+
+  // Encoders never hit the target exactly: allow 10% (at least 8 kbps)
+  let bitrateMatched = null;
+  const actualKbps = sourceKbpsOf(files);
+  if (succeeded && pending.requestedKbps && actualKbps) {
+    bitrateMatched = Math.abs(actualKbps - pending.requestedKbps) <= Math.max(pending.requestedKbps * 0.1, 8);
+  }
+  return { succeeded, bitrateMatched };
+}
+
+module.exports = {
+  SINGLE_FILE_TOLERANCE,
+  sourceKbpsOf,
+  summarizeAudioFiles,
+  isM4bPath,
+  singleFileTargetKbps,
+  multiFileBitrate,
+  singleFileBitrate,
+  singleFileDecision,
+  getMetadataDifferences,
+  evaluateEncodeOutcome,
+};

@@ -1,0 +1,48 @@
+# Rootless Podman Quadlet example.
+# Install: cp abs-autoconverter.container ~/.config/containers/systemd/
+#          mkdir -p ~/abs-autoconverter/data
+#          printf '%s' 'YOUR_ABS_API_TOKEN' | podman secret create abs_token -
+#          systemctl --user daemon-reload && systemctl --user start abs-autoconverter
+
+[Unit]
+Description=Audiobookshelf m4b autoconverter
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+Image=ghcr.io/upmcplanetracker/docker-absautoconverter:latest
+ContainerName=abs-autoconverter
+AutoUpdate=registry
+
+# Map the image's node user (1000) to your host user so ./data stays yours
+UserNS=keep-id:uid=1000,gid=1000
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=ALL
+
+Volume=%h/abs-autoconverter/data:/data:Z
+Secret=abs_token,type=mount,target=/run/secrets/abs_token,mode=0400,uid=1000
+
+Environment=TZ=America/New_York
+Environment=DOMAIN=https://abs.example.com
+Environment=LIBRARY_ID=lib1-id
+Environment=TOKEN_FILE=/run/secrets/abs_token
+Environment=MAX_PARALLEL_CONVERSIONS=2
+Environment=BITRATE=source
+Environment=BITRATE_CAP=64k
+Environment=CONVERT_SINGLE_FILES=true
+Environment=CONVERT_NON_M4B=true
+Environment=FAILURE_PERSIST_PATH=/data/failures.json
+Environment=CONVERSION_LOG_PATH=/data/conversions.log
+
+HealthCmd=node healthcheck.js
+HealthInterval=60s
+HealthStartPeriod=30s
+HealthOnFailure=kill
+
+[Service]
+Restart=on-failure
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target
