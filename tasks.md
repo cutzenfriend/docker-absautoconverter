@@ -8,7 +8,8 @@
 - [x] `src/converter.js` (busy checks, slot accounting, pagination, 4xx failure recording) + tests with a fake client
 - [x] `index.js` (single-flight cycles, signals, heartbeat) and `healthcheck.js`
 - [x] Dockerfile, `.dockerignore`, lockfile
-- [x] `.github/workflows/docker.yml` (manual, amd64), Dependabot
+- [x] `.github/workflows/docker.yml` (manual + `vX.Y.Z` tag push if not already in GHCR, amd64), Dependabot
+- [x] Pin `ws` to `^8.23.1` via npm `overrides` (GHSA-37g9-w4hg-h9qr; `engine.io-client` still pins `~8.21.0`)
 - [x] `docker-compose.yml`, `quadlet/abs-autoconverter.container`
 - [x] ESLint config
 - [x] README rewrite

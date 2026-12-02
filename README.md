@@ -17,7 +17,10 @@ Only one cycle runs at a time. If a cycle is still running when the next one is 
 
 ## Running
 
-Images are built manually through the **Build image** workflow (Actions → Run workflow) and pushed to `ghcr.io/upmcplanetracker/docker-absautoconverter` (`latest`, the short commit SHA, and an optional extra tag). Only `linux/amd64` is built.
+Images are built by the **Build image** workflow and pushed to `ghcr.io/upmcplanetracker/docker-absautoconverter`. Only `linux/amd64` is built.
+
+- **Manual** (Actions → Build image → Run workflow): always builds; pushes `latest`, the short commit SHA, and an optional extra tag.
+- **Tag push** (`git tag v2.1.0 && git push origin v2.1.0`): builds only if `2.1.0` isn't already in GHCR; pushes `2.1.0`, `2.1`, `latest` and the short SHA. Re-pushing an existing version tag is a no-op.
 
 ### Podman Quadlet
 

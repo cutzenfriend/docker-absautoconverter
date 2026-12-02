@@ -1,6 +1,10 @@
 name: Build image
 
-# Manual only: Actions → "Build image" → Run workflow
+# Triggers:
+#   - Manual: Actions → "Build image" → Run workflow (always builds).
+#   - Tag push matching vX.Y.Z: builds only if ghcr.io/<repo>:X.Y.Z does not
+#     already exist, so re-pushing or re-creating a tag never overwrites a
+#     published version.
 on:
   workflow_dispatch:
     inputs:
@@ -8,6 +12,9 @@ on:
         description: Extra image tag (e.g. 2.0.0); "latest" and the short SHA are always pushed
         required: false
         type: string
+  push:
+    tags:
+      - "v*.*.*"
 
 permissions:
   contents: read
@@ -17,12 +24,51 @@ concurrency:
   group: docker-build
   cancel-in-progress: false
 
-env:
-  IMAGE: ghcr.io/${{ github.repository }}
-
 jobs:
-  build:
+  # Decides whether the build job runs. Manual runs always build; tag pushes
+  # build only when the matching version tag is missing from GHCR.
+  check:
     runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      image: ${{ steps.image.outputs.name }}
+    steps:
+      - id: image
+        name: Resolve image name (GHCR requires lowercase)
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/login-action@v4
+        if: github.event_name == 'push'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: check
+        name: Skip if version already published
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != "push" ]; then
+            echo "Manual run: building."
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          version="${GITHUB_REF_NAME#v}"
+          if docker buildx imagetools inspect "${IMAGE}:${version}" > /dev/null 2>&1; then
+            echo "::notice::${IMAGE}:${version} already exists; skipping build."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "${IMAGE}:${version} not found; building."
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ${{ needs.check.outputs.image }}
     steps:
       - uses: actions/checkout@v7
 
@@ -45,14 +91,18 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Tag push v2.1.0 → 2.1.0, 2.1, latest, sha-xxxxxxx
+      # Manual run      → latest, sha-xxxxxxx, plus the optional input tag
       - id: meta
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.IMAGE }}
           tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest
             type=sha,format=short
-            type=raw,value=${{ inputs.tag }},enable=${{ inputs.tag != '' }}
+            type=raw,value=${{ inputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' }}
 
       - uses: docker/build-push-action@v7
         with:

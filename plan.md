@@ -37,7 +37,7 @@ test/*.test.js      node:test unit tests
 - `node:24-alpine`, non-root `node` user, `npm ci --omit=dev` from a committed lockfile
 - SIGTERM/SIGINT handling, HEALTHCHECK via heartbeat file in `/tmp`
 - `.dockerignore`, OCI labels
-- GitHub Actions: manual (`workflow_dispatch`) only, `linux/amd64` only, lint + test then push to GHCR
+- GitHub Actions: manual (`workflow_dispatch`) or `vX.Y.Z` tag push (skipped when that version already exists in GHCR), `linux/amd64` only, lint + test then push to GHCR
 - Dependabot for npm, Actions and the Docker base image
 - `docker-compose.yml` and a Podman Quadlet example pointing at the GHCR image
 - `TOKEN_FILE` for Podman/Docker secrets
