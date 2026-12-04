@@ -1,5 +1,6 @@
 const axios = require('axios');
 const cron = require('node-cron');
+const crypto = require('crypto');
 const fs = require('fs');
 
 function log(message) {
@@ -7,6 +8,17 @@ function log(message) {
   const pad = (n) => String(n).padStart(2, '0');
   const timestamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
   console.log(`[${timestamp}] ${message}`);
+}
+
+// e.g. "1h 5m", "12m 30s", "45s"
+function formatDuration(ms) {
+  const totalSeconds = Math.max(0, Math.round(ms / 1000));
+  const h = Math.floor(totalSeconds / 3600);
+  const m = Math.floor((totalSeconds % 3600) / 60);
+  const sec = totalSeconds % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${sec}s`;
+  return `${sec}s`;
 }
 
 var DOMAIN;
@@ -25,6 +37,8 @@ var CONVERT_SINGLE_FILES;
 var CONVERT_NON_M4B;
 var RUN_ON_START;
 var DO_NOT_MERGE_M4B;
+var HTTP_TIMEOUT_MS;
+var LOG_PROGRESS;
 
 if (process.env.TZ) {
   log('Timezone is set to: ' + process.env.TZ);
@@ -146,8 +160,24 @@ if (['true', '1', 'yes'].includes(String(process.env.DO_NOT_MERGE_M4B).toLowerCa
 } else {
   DO_NOT_MERGE_M4B = false;
 }
+if (process.env.HTTP_TIMEOUT_MS) {
+  HTTP_TIMEOUT_MS = parseInt(process.env.HTTP_TIMEOUT_MS);
+  log('HTTP_TIMEOUT_MS is set to: ' + HTTP_TIMEOUT_MS);
+} else {
+  HTTP_TIMEOUT_MS = 60000;
+}
+if (['true', '1', 'yes'].includes(String(process.env.LOG_PROGRESS).toLowerCase())) {
+  LOG_PROGRESS = true;
+  log('LOG_PROGRESS is enabled: live encode progress and completions are read from the Audiobookshelf Socket.IO feed');
+} else {
+  LOG_PROGRESS = false;
+}
 
+// Every request authenticates via header, so the token never ends up in a
+// URL (and from there in Audiobookshelf or reverse proxy access logs)
 const headers = { Authorization: 'Bearer ' + TOKEN };
+// Without a timeout a hanging request would stall the cycle forever
+axios.defaults.timeout = HTTP_TIMEOUT_MS;
 
 const failureCounts = new Map();
 
@@ -179,12 +209,25 @@ function saveFailureCounts() {
 
 loadFailureCounts();
 
+// Fingerprint of an item's metadata as listed by ABS. It only changes when
+// the book is edited in Audiobookshelf, unlike updatedAt, which also moves
+// when ABS rescans the files (e.g. after our own encode or embed).
+function metadataKeyOf(metadata) {
+  return crypto.createHash('sha1').update(JSON.stringify(metadata || {})).digest('hex').slice(0, 16);
+}
+
 function collectItems(obj, results = []) {
   if (Array.isArray(obj)) {
     obj.forEach(item => collectItems(item, results));
   } else if (obj && typeof obj === 'object') {
     if (obj.id && obj.media?.metadata?.title) {
-      results.push({ id: obj.id, title: obj.media.metadata.title, updatedAt: obj.updatedAt || null, isFile: !!obj.isFile });
+      results.push({
+        id: obj.id,
+        title: obj.media.metadata.title,
+        updatedAt: obj.updatedAt || null,
+        isFile: !!obj.isFile,
+        metadataKey: metadataKeyOf(obj.media.metadata),
+      });
     }
     Object.values(obj).forEach(value => collectItems(value, results));
   }
@@ -300,15 +343,68 @@ function writeConversionLog(entry) {
   }
 }
 
-function recordFailure(itemId, title, kind = 'Conversion') {
-  const count = (failureCounts.get(itemId)?.count || 0) + 1;
-  failureCounts.set(itemId, { title, count });
+function recordFailure(itemId, title, metadataKey, kind = 'Conversion') {
+  const previous = failureCounts.get(itemId);
+  const count = (previous?.count || 0) + 1;
+  failureCounts.set(itemId, { title, count, metadataKey: metadataKey || previous?.metadataKey || null });
   if (count >= MAX_CONVERSION_FAILURES) {
-    log(`WARNING: ${kind} failed for "${title}" (${count}/${MAX_CONVERSION_FAILURES}) — item will be skipped, fix metadata and restart to retry`);
+    log(`WARNING: ${kind} failed for "${title}" (${count}/${MAX_CONVERSION_FAILURES}) — item will be skipped until the book is edited in Audiobookshelf`);
   } else {
     log(`${kind} failed for "${title}" (${count}/${MAX_CONVERSION_FAILURES})`);
   }
   saveFailureCounts();
+}
+
+// A success means the item is fine again, so forget earlier failed attempts
+function clearFailures(itemId) {
+  if (failureCounts.delete(itemId)) saveFailureCounts();
+}
+
+// Whether an item has reached the failure limit. Editing the book in ABS
+// (different metadataKey) resets its count, so a fixed book is retried
+// without a restart. Entries without a key (written by older versions) take
+// the current key as their baseline.
+function isBlocked(item) {
+  const entry = failureCounts.get(item.id);
+  if (!entry) return false;
+  if (item.metadataKey) {
+    if (!entry.metadataKey) {
+      entry.metadataKey = item.metadataKey;
+      saveFailureCounts();
+    } else if (entry.metadataKey !== item.metadataKey) {
+      failureCounts.delete(item.id);
+      saveFailureCounts();
+      log(`Metadata changed for "${item.title}", failure count reset`);
+      return false;
+    }
+  }
+  return entry.count >= MAX_CONVERSION_FAILURES;
+}
+
+// Error text including ABS's response body (e.g. "Invalid audiobook: no audio tracks")
+function describeError(error) {
+  const body = error.response?.data;
+  return typeof body === 'string' && body ? `${error.message}: ${body}` : error.message;
+}
+
+// Start an m4b encode. Returns whether ABS accepted it. A 4xx rejection counts
+// as a failed attempt; timeouts, network errors and 5xx don't, so an ABS
+// outage can't block books.
+async function startEncode(item, bitrate) {
+  const params = { bitrate };
+  if (CODEC) params.codec = CODEC;
+  try {
+    await axios.post(`${DOMAIN}/api/tools/item/${item.id}/encode-m4b`, null, { headers, params });
+    return true;
+  } catch (error) {
+    log(`Error starting conversion for ${item.title}: ${describeError(error)}`);
+    const status = error.response?.status;
+    const alreadyRunning = String(error.response?.data || '').includes('already processing');
+    if (status >= 400 && status < 500 && !alreadyRunning) {
+      recordFailure(item.id, item.title, item.metadataKey, 'Starting conversion');
+    }
+    return false;
+  }
 }
 
 // Count a failed outcome check; give up after a few attempts so a broken
@@ -342,6 +438,7 @@ async function checkEmbedOutcome(itemId, pending) {
   if (remaining.length === 0) {
     log(`Metadata embedded: ${pending.title} (updated: ${pending.differences.join(', ')})`);
     checkedSingleFileItems.set(itemId, details.updatedAt);
+    clearFailures(itemId);
     if (CONVERSION_LOG_PATH) {
       writeConversionLog({
         type: 'embed-metadata',
@@ -354,7 +451,7 @@ async function checkEmbedOutcome(itemId, pending) {
     }
   } else {
     log(`Metadata embed for "${pending.title}" did not apply, still differs in: ${remaining.join(', ')}`);
-    recordFailure(itemId, pending.title, 'Metadata embed');
+    recordFailure(itemId, pending.title, pending.metadataKey, 'Metadata embed');
   }
   pendingConversions.delete(itemId);
 }
@@ -363,79 +460,107 @@ async function checkEmbedOutcome(itemId, pending) {
 // failure), so the outcome cannot be read from the task list. Instead, once a
 // task we started is no longer active, the item's file state tells the result:
 // a successful encode replaces the audio files with a single m4b.
+async function checkEncodeOutcome(itemId, pending) {
+  // ABS doesn't rescan the item after an encode; its file watcher picks the
+  // change up later (or never, if disabled). Rescan so the check sees the new
+  // file. Items stored directly in the library folder can't be rescanned, so
+  // an error here just means checking with what ABS has.
+  try {
+    await axios.post(`${DOMAIN}/api/items/${itemId}/scan`, null, { headers });
+  } catch (error) {
+    // Fall through
+  }
+
+  const files = await getItemAudioInfo(itemId);
+  if (files === null) {
+    retryOutcomeCheck(itemId, pending, 'conversion');
+    return;
+  }
+
+  if (files.length === 0) {
+    log(`Warning: "${pending.title}" has no audio files anymore, cannot determine conversion outcome`);
+    pendingConversions.delete(itemId);
+    return;
+  }
+
+  let succeeded;
+  if (pending.singleFile) {
+    // A single-file conversion keeps one file either way, so the outcome
+    // shows in the result itself: it must be an m4b at (or below) the
+    // requested bitrate — an unchanged file means the encode failed
+    const actualKbps = files[0].bitrateKbps || 0;
+    const requestedKbps = parseInt(pending.requestedBitrate) || 0;
+    const resultPath = (files[0].path || '').toLowerCase();
+    const isM4b = resultPath === '' || resultPath.endsWith('.m4b');
+    succeeded = files.length === 1 && isM4b && requestedKbps > 0 && actualKbps > 0 && actualKbps <= requestedKbps * 1.1;
+  } else {
+    succeeded = files.length === 1;
+  }
+
+  if (succeeded) {
+    const after = summarizeAudioFiles(files);
+    const before = pending.before;
+    const beforeText = before ? `${before.fileCount} file(s), ${before.codec || '?'} @ ${before.bitrate || '?'}` : 'unknown source';
+    const finishedAt = new Date();
+    const took = formatDuration(finishedAt.getTime() - Date.parse(pending.startedAt));
+    log(`Conversion completed: ${pending.title} (${beforeText} -> ${after.codec || '?'} @ ${after.bitrate || '?'}), took ${took}`);
+
+    // Verify the result matches the requested bitrate. Encoders never hit
+    // the target exactly, so allow 10% (at least 8 kbps) deviation.
+    let bitrateMatched = null;
+    const requestedKbps = parseInt(pending.requestedBitrate);
+    const actualKbps = after.bitrate ? parseInt(after.bitrate) : null;
+    if (requestedKbps && actualKbps) {
+      bitrateMatched = Math.abs(actualKbps - requestedKbps) <= Math.max(requestedKbps * 0.1, 8);
+      if (!bitrateMatched) {
+        log(`WARNING: "${pending.title}" was encoded at ${after.bitrate} but ${pending.requestedBitrate} was requested`);
+      }
+    }
+
+    // The converted file is a new state, so let the next scan check it again
+    if (pending.singleFile) checkedSingleFileItems.delete(itemId);
+    clearFailures(itemId);
+
+    if (CONVERSION_LOG_PATH) {
+      writeConversionLog({
+        type: 'encode',
+        title: pending.title,
+        itemId,
+        startedAt: pending.startedAt,
+        finishedAt: finishedAt.toISOString(),
+        requestedBitrate: pending.requestedBitrate,
+        bitrateMatched,
+        before,
+        after,
+      });
+    }
+  } else {
+    recordFailure(itemId, pending.title, pending.metadataKey);
+  }
+  pendingConversions.delete(itemId);
+}
+
+// Check the outcome of one encode or embed we started. Both the cron cycle
+// and the live progress feed (task_finished) can get here for the same item;
+// the flag is set before the first await, so the second caller skips it.
+async function resolvePending(itemId, pending) {
+  if (pending.resolving) return;
+  pending.resolving = true;
+  try {
+    if (pending.embed) await checkEmbedOutcome(itemId, pending);
+    else await checkEncodeOutcome(itemId, pending);
+  } finally {
+    pending.resolving = false;
+  }
+}
+
 async function processPendingConversions(activeItemIds, embedBusyItemIds) {
   for (const [itemId, pending] of [...pendingConversions]) {
-    if (pending.embed) {
-      // Queued embeds are not in the task list yet, so check the queue too
-      if (!embedBusyItemIds.has(itemId)) await checkEmbedOutcome(itemId, pending);
-      continue;
-    }
-    if (activeItemIds.has(itemId)) continue; // still running
-
-    const files = await getItemAudioInfo(itemId);
-    if (files === null) {
-      retryOutcomeCheck(itemId, pending, 'conversion');
-      continue;
-    }
-
-    if (files.length === 0) {
-      log(`Warning: "${pending.title}" has no audio files anymore, cannot determine conversion outcome`);
-      pendingConversions.delete(itemId);
-      continue;
-    }
-
-    let succeeded;
-    if (pending.singleFile) {
-      // A single-file conversion keeps one file either way, so the outcome
-      // shows in the result itself: it must be an m4b at (or below) the
-      // requested bitrate — an unchanged file means the encode failed
-      const actualKbps = files[0].bitrateKbps || 0;
-      const requestedKbps = parseInt(pending.requestedBitrate) || 0;
-      const resultPath = (files[0].path || '').toLowerCase();
-      const isM4b = resultPath === '' || resultPath.endsWith('.m4b');
-      succeeded = files.length === 1 && isM4b && requestedKbps > 0 && actualKbps > 0 && actualKbps <= requestedKbps * 1.1;
-    } else {
-      succeeded = files.length === 1;
-    }
-
-    if (succeeded) {
-      const after = summarizeAudioFiles(files);
-      const before = pending.before;
-      const beforeText = before ? `${before.fileCount} file(s), ${before.codec || '?'} @ ${before.bitrate || '?'}` : 'unknown source';
-      log(`Conversion completed: ${pending.title} (${beforeText} -> ${after.codec || '?'} @ ${after.bitrate || '?'})`);
-
-      // Verify the result matches the requested bitrate. Encoders never hit
-      // the target exactly, so allow 10% (at least 8 kbps) deviation.
-      let bitrateMatched = null;
-      const requestedKbps = parseInt(pending.requestedBitrate);
-      const actualKbps = after.bitrate ? parseInt(after.bitrate) : null;
-      if (requestedKbps && actualKbps) {
-        bitrateMatched = Math.abs(actualKbps - requestedKbps) <= Math.max(requestedKbps * 0.1, 8);
-        if (!bitrateMatched) {
-          log(`WARNING: "${pending.title}" was encoded at ${after.bitrate} but ${pending.requestedBitrate} was requested`);
-        }
-      }
-
-      // The converted file is a new state, so let the next scan check it again
-      if (pending.singleFile) checkedSingleFileItems.delete(itemId);
-
-      if (CONVERSION_LOG_PATH) {
-        writeConversionLog({
-          type: 'encode',
-          title: pending.title,
-          itemId,
-          startedAt: pending.startedAt,
-          finishedAt: new Date().toISOString(),
-          requestedBitrate: pending.requestedBitrate,
-          bitrateMatched,
-          before,
-          after,
-        });
-      }
-    } else {
-      recordFailure(itemId, pending.title);
-    }
-    pendingConversions.delete(itemId);
+    // Already resolved via task_finished since the snapshot was taken
+    if (pendingConversions.get(itemId) !== pending) continue;
+    // Queued embeds are not in the task list yet, so check the queue too
+    if (pending.embed ? embedBusyItemIds.has(itemId) : activeItemIds.has(itemId)) continue; // still running
+    await resolvePending(itemId, pending);
   }
 }
 
@@ -479,7 +604,7 @@ async function processSingleFileItems(slotsAvailable, activeItemIds, embedBusyIt
         if (checkBudget <= 0 || !hasCapacity()) break;
         if (checkedSingleFileItems.has(item.id) && checkedSingleFileItems.get(item.id) === item.updatedAt) continue;
         if (activeItemIds.has(item.id) || embedBusyItemIds.has(item.id) || pendingConversions.has(item.id)) continue;
-        if ((failureCounts.get(item.id)?.count || 0) >= MAX_CONVERSION_FAILURES) {
+        if (isBlocked(item)) {
           log(`Single-file skip: ${item.title} — too many failed attempts`);
           checkedSingleFileItems.set(item.id, item.updatedAt);
           continue;
@@ -513,11 +638,10 @@ async function processSingleFileItems(slotsAvailable, activeItemIds, embedBusyIt
             : (targetKbps || 128);
           const bitrate = encodeKbps + 'k';
           log(`Starting single-file conversion: ${item.title} (${codec} @ ${sourceText} -> m4b @ ${bitrate})`);
-          try {
-            const codecParam = CODEC ? `&codec=${CODEC}` : '';
-            await axios.post(`${DOMAIN}/api/tools/item/${item.id}/encode-m4b?token=${TOKEN}&bitrate=${bitrate}${codecParam}`);
+          if (await startEncode(item, bitrate)) {
             pendingConversions.set(item.id, {
               title: item.title,
+              metadataKey: item.metadataKey,
               startedAt: new Date().toISOString(),
               requestedBitrate: bitrate,
               before: summarizeAudioFiles(files),
@@ -525,8 +649,6 @@ async function processSingleFileItems(slotsAvailable, activeItemIds, embedBusyIt
             });
             slotsAvailable--;
             started++;
-          } catch (error) {
-            log('Error starting re-encode for ' + item.title + ': ' + error.message);
           }
           continue;
         }
@@ -548,6 +670,7 @@ async function processSingleFileItems(slotsAvailable, activeItemIds, embedBusyIt
             await axios.post(`${DOMAIN}/api/tools/item/${item.id}/embed-metadata?backup=0`, null, { headers });
             pendingConversions.set(item.id, {
               title: item.title,
+              metadataKey: item.metadataKey,
               startedAt: new Date().toISOString(),
               embed: true,
               differences,
@@ -598,27 +721,23 @@ async function getActiveConversions() {
     ].filter(Boolean));
     return { count: active.length, activeItemIds, embedBusyItemIds };
   } catch (error) {
-    log('Warning: failed to fetch tasks, falling back to full slot count: ' + error.message);
-    return { count: -1, activeItemIds: new Set(), embedBusyItemIds: new Set() };
+    log('Warning: failed to fetch tasks, skipping this cycle: ' + error.message);
+    return null;
   }
 }
 
 async function start() {
-  const { count: activeCount, activeItemIds, embedBusyItemIds } = await getActiveConversions();
+  // Without the task list neither free slots nor "no longer active" can be
+  // known, and guessing could start duplicate encodes, so wait for next cycle
+  const tasks = await getActiveConversions();
+  if (tasks === null) return;
+  const { count: activeCount, activeItemIds, embedBusyItemIds } = tasks;
 
-  // Determine the outcome of conversions we started (skip if the task list
-  // could not be fetched, since then "no longer active" is not reliable)
-  if (activeCount >= 0) {
-    await processPendingConversions(activeItemIds, embedBusyItemIds);
-  }
+  // Determine the outcome of conversions we started
+  await processPendingConversions(activeItemIds, embedBusyItemIds);
 
-  let slotsAvailable;
-  if (activeCount < 0) {
-    slotsAvailable = MAX_PARALLEL_CONVERSIONS;
-  } else {
-    slotsAvailable = MAX_PARALLEL_CONVERSIONS - activeCount;
-    log(`Active conversions: ${activeCount}, available slots: ${slotsAvailable}`);
-  }
+  let slotsAvailable = MAX_PARALLEL_CONVERSIONS - activeCount;
+  log(`Active conversions: ${activeCount}, available slots: ${slotsAvailable}`);
   if (slotsAvailable <= 0) {
     log('No available conversion slots, skipping this cycle');
     return;
@@ -658,7 +777,7 @@ async function start() {
         continue;
       }
 
-      if ((failureCounts.get(item.id)?.count || 0) >= MAX_CONVERSION_FAILURES) {
+      if (isBlocked(item)) {
         log(`Skipping (too many failures): ${item.title}`);
         continue;
       }
@@ -697,19 +816,15 @@ async function start() {
       }
 
       log('Starting conversion: ' + item.title);
-      try {
-        const codecParam = CODEC ? `&codec=${CODEC}` : '';
-        await axios.post(`${DOMAIN}/api/tools/item/${item.id}/encode-m4b?token=${TOKEN}&bitrate=${bitrate}${codecParam}`);
-        pendingConversions.set(item.id, {
-          title: item.title,
-          startedAt: new Date().toISOString(),
-          requestedBitrate: bitrate,
-          before: summarizeAudioFiles(sourceFiles),
-        });
-      } catch (error) {
-        log('Error starting conversion for ' + item.title + ': ' + error.message);
-      }
-
+      // A rejected start doesn't use up a slot, so the next book can have it
+      if (!(await startEncode(item, bitrate))) continue;
+      pendingConversions.set(item.id, {
+        title: item.title,
+        metadataKey: item.metadataKey,
+        startedAt: new Date().toISOString(),
+        requestedBitrate: bitrate,
+        before: summarizeAudioFiles(sourceFiles),
+      });
       slotsAvailable--;
       totalStarted++;
     }
@@ -727,20 +842,111 @@ async function start() {
   log(`Conversion cycle complete: ${totalStarted} conversion(s)${embedText} started`);
 }
 
-function scheduleCron() {
-  cron.schedule(CRON_SETTING, () => {
-    start().catch(error => {
-      log('Unhandled error in start(): ' + error.message);
-    });
+// Live progress from Audiobookshelf's Socket.IO feed. ABS doesn't include
+// progress in GET /api/tasks; encodes emit `task_progress` to admin sockets
+// instead, and every task end is announced with `task_finished`. A socket logs
+// in by emitting `auth` with the same API token used for REST. The feed is
+// informational only: connection problems are logged once per outage and
+// never affect the conversion cycles, which keep working without it.
+const PROGRESS_MILESTONES = [25, 50, 75];
+
+function reportProgress(itemId, progress) {
+  const pending = pendingConversions.get(itemId);
+  if (!pending || pending.embed || !Number.isFinite(progress)) return;
+  // Updates can jump past several milestones at once; log only the highest
+  const step = PROGRESS_MILESTONES.filter(m => progress >= m).pop() || 0;
+  if (step <= (pending.progressStep || 0)) return;
+  pending.progressStep = step;
+
+  // Linear estimate from the time so far. Rough: parallel encodes speed up
+  // when others finish, and moving the m4b into place comes after 100%.
+  let etaText = '';
+  const elapsedMs = Date.now() - Date.parse(pending.startedAt);
+  if (elapsedMs > 0 && progress > 0 && progress < 100) {
+    const remainingMs = elapsedMs * (100 - progress) / progress;
+    const eta = new Date(Date.now() + remainingMs);
+    const pad = (n) => String(n).padStart(2, '0');
+    etaText = ` (~${formatDuration(remainingMs)} left, ETA ${pad(eta.getHours())}:${pad(eta.getMinutes())})`;
+  }
+  log(`Encoding: ${pending.title} — ${step}%${etaText}`);
+}
+
+// Resolve a finished encode or embed right away, so its completion line and
+// conversion log entry appear when the book is done instead of next cycle
+function handleTaskFinished(task) {
+  const itemId = task?.data?.libraryItemId;
+  const pending = itemId ? pendingConversions.get(itemId) : null;
+  if (!pending) return;
+  const isEmbedTask = task.action === 'embed-metadata';
+  const isEncodeTask = String(task.action || '').includes('encode-m4b');
+  if (pending.embed ? !isEmbedTask : !isEncodeTask) return;
+  if (task.isFailed) {
+    const what = pending.embed ? 'metadata embed' : 'encode';
+    log(`Audiobookshelf reported the ${what} of "${pending.title}" as failed${task.error ? `: ${task.error}` : ''}`);
+  }
+  resolvePending(itemId, pending).catch(error => {
+    log(`Error checking finished task for "${pending.title}": ${error.message}`);
   });
 }
 
-if (RUN_ON_START) {
-  start()
-    .catch(error => {
-      log('Unhandled error in initial start(): ' + error.message);
-    })
-    .finally(scheduleCron);
-} else {
-  scheduleCron();
+function startProgressFeed() {
+  const { io } = require('socket.io-client');
+  // ABS serves Socket.IO under its base path, so a DOMAIN like
+  // https://host/audiobookshelf works behind a sub-path proxy too
+  const url = new URL(DOMAIN);
+  const socket = io(url.origin, {
+    path: `${url.pathname.replace(/\/+$/, '')}/socket.io`,
+    reconnectionDelay: 5000,
+    reconnectionDelayMax: 60000,
+  });
+  let connectedOnce = false;
+  let outageLogged = false;
+
+  socket.on('connect', () => socket.emit('auth', TOKEN));
+  socket.on('init', () => {
+    if (!connectedOnce || outageLogged) log('Live progress: connected to Audiobookshelf');
+    connectedOnce = true;
+    outageLogged = false;
+  });
+  socket.on('auth_failed', (data) => {
+    log(`WARNING: Live progress disabled: Audiobookshelf rejected the socket login (${data?.message || 'unknown reason'}). It needs an API key of an admin user`);
+    socket.disconnect();
+  });
+  socket.on('connect_error', (error) => {
+    if (outageLogged) return;
+    outageLogged = true;
+    log(`Live progress unavailable (${error.message}), retrying in the background`);
+  });
+  socket.on('disconnect', (reason) => {
+    if (outageLogged || reason === 'io client disconnect') return;
+    outageLogged = true;
+    log(`Live progress connection lost (${reason}), reconnecting`);
+  });
+  socket.on('task_progress', (data) => {
+    if (typeof data?.libraryItemId === 'string') reportProgress(data.libraryItemId, Number(data.progress));
+  });
+  socket.on('task_finished', handleTaskFinished);
 }
+
+// Never run two cycles at once: a slow cycle (large library, slow server)
+// overlapping the next one could start duplicate encodes
+let cycleRunning = false;
+
+async function runCycle(reason) {
+  if (cycleRunning) {
+    log(`Previous cycle still running, skipping ${reason} run`);
+    return;
+  }
+  cycleRunning = true;
+  try {
+    await start();
+  } catch (error) {
+    log('Unhandled error in conversion cycle: ' + error.message);
+  } finally {
+    cycleRunning = false;
+  }
+}
+
+if (LOG_PROGRESS) startProgressFeed();
+cron.schedule(CRON_SETTING, () => runCycle('scheduled'));
+if (RUN_ON_START) runCycle('startup');

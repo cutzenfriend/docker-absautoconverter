@@ -24,15 +24,15 @@ https://hub.docker.com/r/cutzenfriend/abs-autoconverter
 
 ## How it works
 
-1. Check for active `.m4b` conversion tasks on the server and calculate available slots (`MAX_PARALLEL_CONVERSIONS` minus active conversions)
-2. Determine the outcome of conversions started in earlier cycles: Audiobookshelf removes encode tasks from its task list as soon as they end, so the outcome is detected by checking the item's files — a single `.m4b` means success, still multiple files means the conversion failed
+1. Check for active `.m4b` conversion tasks on the server and calculate available slots (`MAX_PARALLEL_CONVERSIONS` minus active conversions). If the task list can't be fetched, the cycle is skipped rather than guessing, so no duplicate encodes are started
+2. Determine the outcome of conversions started in earlier cycles: Audiobookshelf removes encode tasks from its task list as soon as they end, so the book is rescanned and the outcome is detected by checking the item's files — a single `.m4b` means success, still multiple files means the conversion failed. With `LOG_PROGRESS`, this happens as soon as Audiobookshelf reports the task as finished
 3. Successful conversions are logged with a before/after summary (and optionally appended to a persistent log file via `CONVERSION_LOG_PATH`); failed ones increment the item's failure counter, and items that reach `MAX_CONVERSION_FAILURES` are skipped in all future cycles
 4. For each configured library (supports multiple, comma-separated), fetch multi-file audiobooks via the Audiobookshelf API
 5. Start `.m4b` conversions for available slots — libraries are processed sequentially and share the slot pool; already-converting and failure-blocked items are skipped
 6. Encoding uses the configured `BITRATE`, or when set to `"source"`, matches each item's original audio bitrate
 7. Optionally, leftover slots are used for single-file books: `CONVERT_SINGLE_FILES` re-encodes those more than 10% above the target bitrate, `CONVERT_NON_M4B` converts those that are not m4b regardless of bitrate
 8. Optionally (`EMBED_METADATA`), single-file books that don't need a conversion but whose embedded tags differ from Audiobookshelf get the Audiobookshelf metadata embedded (quick embed)
-9. Repeat on a cron schedule (default: every hour at minute 20)
+9. Repeat on a cron schedule (default: every hour at minute 20). A cycle never overlaps the previous one: if it is still running, the scheduled run is skipped
 
 ## Getting Started
 
@@ -58,6 +58,7 @@ services:
       #RUN_ON_START: "true" #optional - run once immediately, then continue with the cron schedule
       BITRATE: "128k" #optional - default is 128k, set to "source" to match each item's original bitrate
       #DO_NOT_MERGE_M4B: "true" #optional - skip multi-file books containing any .m4b file
+      #LOG_PROGRESS: "true" #optional - live encode progress and instant completion lines (admin API key)
       TOKEN: "YOUR AUDIOBOOKSHELF API TOKEN" #Please edit - mandatory
 ```
 
@@ -67,25 +68,27 @@ services:
 |---|---|---|---|
 | `DOMAIN` | Yes | — | Audiobookshelf server URL (e.g. `https://abs.example.com`) |
 | `LIBRARY_ID` | Yes | — | Audiobookshelf library ID(s). Comma-separated for multiple libraries (e.g. `lib1-id,lib2-id`) |
-| `TOKEN` | Yes | — | Audiobookshelf API token |
+| `TOKEN` | Yes | — | Audiobookshelf API token of an admin user (the encode and embed tools are admin-only). Sent as an `Authorization` header, never in a URL |
 | `MAX_PARALLEL_CONVERSIONS` | No | `5` | Maximum concurrent conversions. Active tasks are checked before each cycle so this limit is respected across runs |
 | `CRON_SETTING` | No | `20 * * * *` | Cron expression for the check interval |
 | `RUN_ON_START` | No | `false` | When `true`, runs one conversion cycle immediately at container startup, then continues with `CRON_SETTING` |
 | `BITRATE` | No | `128k` | M4B encoding bitrate. Set to `"source"` to match each item's original audio bitrate |
 | `BITRATE_CAP` | No | — | When set, uses the lower of the item's source bitrate and this cap (e.g. `120k`). Prevents upscaling low-bitrate books while still normalizing high-bitrate ones. Overrides `BITRATE` when set |
 | `CODEC` | No | `aac` | Audio codec for encoding (e.g. `aac`, `opus`, `mp3`). Uses Audiobookshelf's default (`aac`) if not set |
-| `MAX_CONVERSION_FAILURES` | No | `3` | Number of failed conversion attempts before an item is permanently skipped. Reset by restarting the container (or persisted via `FAILURE_PERSIST_PATH`) |
+| `MAX_CONVERSION_FAILURES` | No | `3` | Number of failed conversion attempts before an item is skipped. Editing the book in Audiobookshelf resets its count, a successful conversion clears it. Without `FAILURE_PERSIST_PATH`, counts also reset when the container restarts |
 | `FAILURE_PERSIST_PATH` | No | — | Path to a JSON file for persisting failure counts across container restarts (e.g. `/data/failures.json`). Requires a volume mount |
 | `CONVERSION_LOG_PATH` | No | — | Path to a persistent conversion log file (e.g. `/data/conversions.log`). One JSON line per completed conversion with before/after file path, codec, bitrate and channels. Requires a volume mount |
 | `EMBED_METADATA` | No | `false` | When `true`, single-file books whose embedded tags (title, author, narrator, genre, year, series) differ from the metadata in Audiobookshelf get it embedded via Audiobookshelf's quick embed (no backup copy). Books that get converted are skipped, since the conversion embeds the metadata anyway |
 | `CONVERT_SINGLE_FILES` | No | `false` | When `true`, single-file books (mp3/m4b) whose bitrate is more than 10% above the target (`BITRATE_CAP` if set, otherwise `BITRATE`) are re-encoded. Multi-file books always take priority; only leftover slots are used. Has no effect with `BITRATE=source` unless `BITRATE_CAP` is set |
 | `CONVERT_NON_M4B` | No | `false` | When `true`, single-file books that are not `.m4b` (e.g. a single mp3) are converted to m4b regardless of their bitrate, encoded at the lower of their source bitrate and the target — nothing gets upscaled. Can be combined with `CONVERT_SINGLE_FILES` |
 | `DO_NOT_MERGE_M4B` | No | `false` | When `true`, multi-file books containing any `.m4b` file are skipped, preventing existing M4B parts (e.g. separate episodes) from being merged into one file. Skipped books are remembered until the container restarts and don't hold up the books behind them. Does not affect single-file conversion options |
+| `LOG_PROGRESS` | No | `false` | When `true`, connects to Audiobookshelf's live event feed (Socket.IO) to log encode progress at 25/50/75% with a rough ETA, and to report each finished conversion or embed immediately instead of on the next cycle. Needs an API key of an admin user; without the feed, everything else keeps working |
+| `HTTP_TIMEOUT_MS` | No | `60000` | Timeout for each request to Audiobookshelf, in milliseconds, so a hanging server can't stall the app |
 | `TZ` | No | `Europe/Berlin` | Container timezone |
 
 ### Persistent failure tracking (optional)
 
-If a book keeps failing (e.g. due to bad metadata), the app will skip it after `MAX_CONVERSION_FAILURES` attempts and log a warning. Failures are detected by checking the item's files after its encode task ends — if the book still has multiple audio files, the conversion did not succeed. Only conversions started by this app are tracked; if the app restarts while a conversion is running, that attempt's outcome is not counted. By default the failure count resets when the container restarts. To persist it across restarts, mount a volume and set `FAILURE_PERSIST_PATH`:
+If a book keeps failing (e.g. due to bad metadata), the app will skip it after `MAX_CONVERSION_FAILURES` attempts and log a warning. Failures are detected by checking the item's files after its encode task ends — if the book still has multiple audio files, the conversion did not succeed. If Audiobookshelf rejects starting an encode (e.g. "no audio tracks"), that counts as a failed attempt too, and the slot goes to the next book; timeouts and server errors don't count, so an Audiobookshelf outage can't block books. Only conversions started by this app are tracked; if the app restarts while a conversion is running, that attempt's outcome is not counted. By default the failure count resets when the container restarts. To persist it across restarts, mount a volume and set `FAILURE_PERSIST_PATH`:
 
 ```yaml
 services:
@@ -101,11 +104,11 @@ The file records the title along with the failure count, so problem books are ea
 
 ```json
 {
-  "li_abc123": { "title": "My Broken Audiobook", "count": 3 }
+  "li_abc123": { "title": "My Broken Audiobook", "count": 3, "metadataKey": "9f2c41d07a1b3e58" }
 }
 ```
 
-To retry a skipped book, fix its metadata in Audiobookshelf and delete its entry from the JSON file (or delete the file entirely), then restart the container. Files written by older versions (plain counts without titles) keep working and are upgraded as new failures are recorded.
+To retry a skipped book, fix it and edit its metadata in Audiobookshelf: the app notices the change on the next cycle, resets the count and tries again (`metadataKey` is a fingerprint of the book's metadata used for this). No restart or file editing needed. Files written by older versions keep working and are upgraded automatically.
 
 ### Conversion log (optional)
 
@@ -137,7 +140,24 @@ With `EMBED_METADATA`, metadata embeds are logged too, with `type` set to `embed
 {"type":"embed-metadata","title":"My Audiobook","itemId":"li_abc123","startedAt":"2026-10-07T10:20:00.000Z","finishedAt":"2026-10-07T10:21:00.000Z","updatedFields":["title","narrator"]}
 ```
 
-Note: completion is detected on the next cron cycle after the encode task finishes. If the app itself restarts while a conversion is running, that conversion will be missing from the log (tracking is in-memory).
+Note: completion is detected on the next cron cycle after the encode task finishes, or right away with `LOG_PROGRESS`. If the app itself restarts while a conversion is running, that conversion will be missing from the log (tracking is in-memory).
+
+### Live progress (optional)
+
+With `LOG_PROGRESS: "true"`, the app listens to Audiobookshelf's live event feed, the same one the web UI uses, and logs each conversion as it runs:
+
+```
+[2026-12-04 10:20:00] Starting conversion: My Audiobook
+[2026-12-04 10:32:10] Encoding: My Audiobook — 25% (~36m 30s left, ETA 11:08)
+[2026-12-04 10:44:25] Encoding: My Audiobook — 50% (~24m 25s left, ETA 11:08)
+[2026-12-04 10:56:40] Encoding: My Audiobook — 75% (~12m 13s left, ETA 11:08)
+[2026-12-04 11:09:05] Conversion completed: My Audiobook (12 file(s), mp3 @ 128k -> aac @ 64k), took 49m 5s
+```
+
+- The ETA is a linear estimate and only a rough guide: parallel encodes speed up when others finish
+- Finished conversions and metadata embeds are checked and logged as soon as Audiobookshelf reports them, instead of on the next cron cycle
+- Audiobookshelf only sends progress to admin users, and the feed needs an API key (created in Audiobookshelf under Settings → API Keys). If the login is rejected, a warning is logged once and the feed stays off
+- The feed is informational only: if it is unreachable, the app retries in the background and conversions keep running on the cron schedule as usual
 
 ### Single-file re-encoding (optional)
 
