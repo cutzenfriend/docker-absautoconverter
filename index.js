@@ -2,6 +2,7 @@ const axios = require('axios');
 const cron = require('node-cron');
 const crypto = require('crypto');
 const fs = require('fs');
+const path = require('path');
 
 function log(message) {
   const now = new Date();
@@ -19,6 +20,19 @@ function formatDuration(ms) {
   if (h > 0) return `${h}h ${m}m`;
   if (m > 0) return `${m}m ${sec}s`;
   return `${sec}s`;
+}
+
+// e.g. "412.3 MB", "1.24 GB"
+function formatBytes(bytes) {
+  if (bytes >= 1e9) return (bytes / 1e9).toFixed(2) + ' GB';
+  return (bytes / 1e6).toFixed(1) + ' MB';
+}
+
+// e.g. "548.2 MB -> 182.0 MB, 366.2 MB (67%) smaller"
+function formatSizeChange(beforeBytes, afterBytes) {
+  const diff = beforeBytes - afterBytes;
+  const pct = beforeBytes > 0 ? Math.round(Math.abs(diff) / beforeBytes * 100) : 0;
+  return `${formatBytes(beforeBytes)} -> ${formatBytes(afterBytes)}, ${formatBytes(Math.abs(diff))} (${pct}%) ${diff >= 0 ? 'smaller' : 'larger'}`;
 }
 
 var DOMAIN;
@@ -39,6 +53,7 @@ var RUN_ON_START;
 var DO_NOT_MERGE_M4B;
 var HTTP_TIMEOUT_MS;
 var LOG_PROGRESS;
+var PENDING_PERSIST_PATH;
 
 if (process.env.TZ) {
   log('Timezone is set to: ' + process.env.TZ);
@@ -124,6 +139,17 @@ if (process.env.FAILURE_PERSIST_PATH) {
   FAILURE_PERSIST_PATH = null;
   log('FAILURE_PERSIST_PATH not set, failure counts will reset on container restart');
 }
+// Encodes and embeds in flight, so their outcome is still checked after a
+// restart. Defaults to pending.json next to the failures file.
+if (process.env.PENDING_PERSIST_PATH) {
+  PENDING_PERSIST_PATH = process.env.PENDING_PERSIST_PATH;
+  log('PENDING_PERSIST_PATH is set to: ' + PENDING_PERSIST_PATH);
+} else if (FAILURE_PERSIST_PATH) {
+  PENDING_PERSIST_PATH = path.join(path.dirname(FAILURE_PERSIST_PATH), 'pending.json');
+  log('PENDING_PERSIST_PATH set to default: ' + PENDING_PERSIST_PATH);
+} else {
+  PENDING_PERSIST_PATH = null;
+}
 if (process.env.CONVERSION_LOG_PATH) {
   CONVERSION_LOG_PATH = process.env.CONVERSION_LOG_PATH;
   log('CONVERSION_LOG_PATH is set to: ' + CONVERSION_LOG_PATH);
@@ -178,6 +204,26 @@ if (['true', '1', 'yes'].includes(String(process.env.LOG_PROGRESS).toLowerCase()
 const headers = { Authorization: 'Bearer ' + TOKEN };
 // Without a timeout a hanging request would stall the cycle forever
 axios.defaults.timeout = HTTP_TIMEOUT_MS;
+// Never follow redirects: on a 301/302 Node turns the encode POST into a GET,
+// which ABS answers with item JSON, so the encode silently never starts.
+// Fail loudly instead and say where DOMAIN should point.
+axios.defaults.maxRedirects = 0;
+axios.interceptors.response.use(undefined, (error) => {
+  const status = error.response?.status;
+  if (status >= 300 && status < 400) {
+    const location = error.response.headers?.location;
+    error.message += ` (Audiobookshelf redirected${location ? ` to ${location}` : ''}; set DOMAIN to the final URL)`;
+  }
+  return Promise.reject(error);
+});
+
+// Write via a temp file and rename, so a crash mid-write can't leave a
+// truncated state file behind
+function writeJsonAtomic(file, data) {
+  const tmp = file + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tmp, file);
+}
 
 const failureCounts = new Map();
 
@@ -200,8 +246,7 @@ function loadFailureCounts() {
 function saveFailureCounts() {
   if (!FAILURE_PERSIST_PATH) return;
   try {
-    const data = Object.fromEntries(failureCounts);
-    fs.writeFileSync(FAILURE_PERSIST_PATH, JSON.stringify(data, null, 2), 'utf8');
+    writeJsonAtomic(FAILURE_PERSIST_PATH, Object.fromEntries(failureCounts));
   } catch (error) {
     log('Warning: failed to save failure counts to ' + FAILURE_PERSIST_PATH + ': ' + error.message);
   }
@@ -241,13 +286,26 @@ async function getItemDetails(itemId) {
     return {
       updatedAt: response.data?.updatedAt || null,
       metadata: response.data?.media?.metadata || {},
-      files: audioFiles.map(f => ({
-        path: f.metadata?.path || f.metadata?.filename || null,
-        codec: f.codec || null,
-        bitrateKbps: f.bitRate ? Math.round(f.bitRate / 1000) : null,
-        channels: f.channels || null,
-        metaTags: f.metaTags || {},
-      })),
+      files: audioFiles.map(f => {
+        const reportedKbps = f.bitRate ? Math.round(f.bitRate / 1000) : null;
+        const sizeBytes = f.metadata?.size > 0 ? f.metadata.size : null;
+        // ABS keeps the bitrate it read at the first scan, even after the file
+        // was re-encoded, so a book converted to 64k can still show 126k and
+        // would be re-encoded every cycle. Size over duration can't go stale;
+        // it includes container overhead and cover art, so it only ever reads
+        // a bit high, and the lower of both figures is the real one.
+        const fromSizeKbps = sizeBytes && f.duration > 0 ? Math.round(sizeBytes * 8 / f.duration / 1000) : null;
+        const bitrateKbps = reportedKbps && fromSizeKbps ? Math.min(reportedKbps, fromSizeKbps) : (reportedKbps || fromSizeKbps);
+        return {
+          path: f.metadata?.path || f.metadata?.filename || null,
+          codec: f.codec || null,
+          bitrateKbps,
+          reportedKbps,
+          sizeBytes,
+          channels: f.channels || null,
+          metaTags: f.metaTags || {},
+        };
+      }),
     };
   } catch (error) {
     log('Warning: failed to fetch audio info for item ' + itemId + ': ' + error.message);
@@ -309,7 +367,17 @@ function summarizeAudioFiles(files) {
     codec: first.codec,
     bitrate: maxKbps > 0 ? maxKbps + 'k' : null,
     channels: first.channels,
+    // Only when ABS reports a size for every file, a partial sum would mislead
+    totalBytes: files.every(f => f.sizeBytes) ? files.reduce((sum, f) => sum + f.sizeBytes, 0) : null,
   };
+}
+
+// e.g. "12 files, 412.3 MB" or "12 files, size unknown"
+function describeFiles(files) {
+  const summary = summarizeAudioFiles(files);
+  if (!summary) return 'no audio files';
+  const count = `${summary.fileCount} file${summary.fileCount === 1 ? '' : 's'}`;
+  return `${count}, ${summary.totalBytes ? formatBytes(summary.totalBytes) : 'size unknown'}`;
 }
 
 function sourceBitrateOf(files) {
@@ -318,7 +386,62 @@ function sourceBitrateOf(files) {
   return maxKbps > 0 ? maxKbps + 'k' : null;
 }
 
+// Encodes and embeds we started, by item id, until their outcome is checked.
+// Mirrored to PENDING_PERSIST_PATH, so after a restart (e.g. an image update)
+// the outcome of work still running in ABS is checked instead of forgotten.
 const pendingConversions = new Map();
+const TRANSIENT_PENDING_FIELDS = ['resolving', 'progressStep'];
+
+function savePending() {
+  if (!PENDING_PERSIST_PATH) return;
+  try {
+    const data = {};
+    for (const [itemId, pending] of pendingConversions) {
+      data[itemId] = Object.fromEntries(Object.entries(pending).filter(([key]) => !TRANSIENT_PENDING_FIELDS.includes(key)));
+    }
+    writeJsonAtomic(PENDING_PERSIST_PATH, data);
+  } catch (error) {
+    log('Warning: failed to save pending conversions to ' + PENDING_PERSIST_PATH + ': ' + error.message);
+  }
+}
+
+function loadPending() {
+  if (!PENDING_PERSIST_PATH) return;
+  try {
+    if (!fs.existsSync(PENDING_PERSIST_PATH)) return;
+    const data = JSON.parse(fs.readFileSync(PENDING_PERSIST_PATH, 'utf8'));
+    for (const [itemId, pending] of Object.entries(data)) {
+      if (pending && pending.title && pending.startedAt) pendingConversions.set(itemId, pending);
+    }
+    if (pendingConversions.size > 0) {
+      log(`Resuming ${pendingConversions.size} conversion(s)/embed(s) started before the restart, their outcome is checked next cycle`);
+    }
+  } catch (error) {
+    log('Warning: failed to load pending conversions from ' + PENDING_PERSIST_PATH + ': ' + error.message);
+  }
+}
+
+function addPending(itemId, pending) {
+  pendingConversions.set(itemId, pending);
+  savePending();
+}
+
+// Totals of the current batch of work, logged once everything has finished
+const batch = { converted: 0, embedded: 0, failed: 0, bytesBefore: 0, bytesAfter: 0 };
+
+function removePending(itemId) {
+  if (!pendingConversions.delete(itemId)) return;
+  savePending();
+  if (pendingConversions.size > 0) return;
+  // A batch of one would just repeat that book's completion line
+  if (batch.converted + batch.embedded + batch.failed > 1) {
+    const sizeText = batch.bytesBefore > 0 ? ` (${formatSizeChange(batch.bytesBefore, batch.bytesAfter)})` : '';
+    log(`All work finished: ${batch.converted} converted${sizeText}, ${batch.embedded} metadata embed(s), ${batch.failed} failed`);
+  }
+  Object.assign(batch, { converted: 0, embedded: 0, failed: 0, bytesBefore: 0, bytesAfter: 0 });
+}
+
+loadPending();
 
 // Single-file items already checked and found to need nothing, mapped to the
 // item's updatedAt at that time. Avoids re-fetching them every cycle, while
@@ -330,6 +453,8 @@ const SINGLE_FILE_CHECK_BUDGET = 100;
 // ABS runs metadata embeds one at a time in its own queue; cap how many of
 // ours wait there so the queue doesn't fill up with a whole library
 const MAX_PENDING_EMBEDS = 10;
+// 100 items per page, so this covers libraries of up to 100,000 books
+const MAX_PAGES = 1000;
 // Multi-file books skipped by DO_NOT_MERGE_M4B. Counted into the library
 // fetch limit so they can't fill the fetch window and starve the books behind
 // them, and not re-fetched or re-logged every cycle. Resets on restart.
@@ -413,7 +538,7 @@ function retryOutcomeCheck(itemId, pending, what) {
   pending.checkAttempts = (pending.checkAttempts || 0) + 1;
   if (pending.checkAttempts >= 3) {
     log(`Warning: could not determine ${what} outcome for "${pending.title}", giving up`);
-    pendingConversions.delete(itemId);
+    removePending(itemId);
   }
 }
 
@@ -439,6 +564,7 @@ async function checkEmbedOutcome(itemId, pending) {
     log(`Metadata embedded: ${pending.title} (updated: ${pending.differences.join(', ')})`);
     checkedSingleFileItems.set(itemId, details.updatedAt);
     clearFailures(itemId);
+    batch.embedded++;
     if (CONVERSION_LOG_PATH) {
       writeConversionLog({
         type: 'embed-metadata',
@@ -452,8 +578,9 @@ async function checkEmbedOutcome(itemId, pending) {
   } else {
     log(`Metadata embed for "${pending.title}" did not apply, still differs in: ${remaining.join(', ')}`);
     recordFailure(itemId, pending.title, pending.metadataKey, 'Metadata embed');
+    batch.failed++;
   }
-  pendingConversions.delete(itemId);
+  removePending(itemId);
 }
 
 // ABS removes encode tasks from /api/tasks as soon as they end (success or
@@ -479,7 +606,7 @@ async function checkEncodeOutcome(itemId, pending) {
 
   if (files.length === 0) {
     log(`Warning: "${pending.title}" has no audio files anymore, cannot determine conversion outcome`);
-    pendingConversions.delete(itemId);
+    removePending(itemId);
     return;
   }
 
@@ -503,7 +630,14 @@ async function checkEncodeOutcome(itemId, pending) {
     const beforeText = before ? `${before.fileCount} file(s), ${before.codec || '?'} @ ${before.bitrate || '?'}` : 'unknown source';
     const finishedAt = new Date();
     const took = formatDuration(finishedAt.getTime() - Date.parse(pending.startedAt));
-    log(`Conversion completed: ${pending.title} (${beforeText} -> ${after.codec || '?'} @ ${after.bitrate || '?'}), took ${took}`);
+    let sizeText = '';
+    if (before?.totalBytes && after.totalBytes) {
+      sizeText = `, ${formatSizeChange(before.totalBytes, after.totalBytes)}`;
+      batch.bytesBefore += before.totalBytes;
+      batch.bytesAfter += after.totalBytes;
+    }
+    batch.converted++;
+    log(`Conversion completed: ${pending.title} (${beforeText} -> ${after.codec || '?'} @ ${after.bitrate || '?'})${sizeText}, took ${took}`);
 
     // Verify the result matches the requested bitrate. Encoders never hit
     // the target exactly, so allow 10% (at least 8 kbps) deviation.
@@ -536,8 +670,9 @@ async function checkEncodeOutcome(itemId, pending) {
     }
   } else {
     recordFailure(itemId, pending.title, pending.metadataKey);
+    batch.failed++;
   }
-  pendingConversions.delete(itemId);
+  removePending(itemId);
 }
 
 // Check the outcome of one encode or embed we started. Both the cron cycle
@@ -598,7 +733,12 @@ async function processSingleFileItems(slotsAvailable, activeItemIds, embedBusyIt
       }
 
       const items = collectItems(response.data);
-      if (items.length === 0) break;
+      // Decide about the next page from what ABS returned, not from the
+      // collected items: collectItems drops books without a title, and a
+      // short page caused by that must not end the scan early
+      const rawCount = Array.isArray(response.data?.results) ? response.data.results.length : items.length;
+      const total = Number(response.data?.total);
+      const hasMore = Number.isFinite(total) ? (page + 1) * 100 < total : rawCount >= 100;
 
       for (const item of items) {
         if (checkBudget <= 0 || !hasCapacity()) break;
@@ -623,7 +763,11 @@ async function processSingleFileItems(slotsAvailable, activeItemIds, embedBusyIt
 
         const codec = files[0].codec || 'unknown codec';
         const sourceKbps = files[0].bitrateKbps || 0;
-        const sourceText = sourceKbps > 0 ? sourceKbps + 'k' : 'unknown';
+        // ABS's own figure, if it's clearly off from the file size (see getItemDetails)
+        const reported = files[0].reportedKbps;
+        const staleText = reported && sourceKbps > 0 && reported > sourceKbps * 1.1 ? `, ABS reports ${reported}k` : '';
+        const sourceText = (sourceKbps > 0 ? sourceKbps + 'k' : 'unknown') + staleText;
+        const sizeText = files[0].sizeBytes ? `, ${formatBytes(files[0].sizeBytes)}` : '';
         const isM4b = (files[0].path || '').toLowerCase().endsWith('.m4b');
 
         const wantsFormat = CONVERT_NON_M4B && !isM4b;
@@ -637,9 +781,9 @@ async function processSingleFileItems(slotsAvailable, activeItemIds, embedBusyIt
             ? (targetKbps ? Math.min(sourceKbps, targetKbps) : sourceKbps)
             : (targetKbps || 128);
           const bitrate = encodeKbps + 'k';
-          log(`Starting single-file conversion: ${item.title} (${codec} @ ${sourceText} -> m4b @ ${bitrate})`);
+          log(`Starting single-file conversion: ${item.title} (${codec} @ ${sourceText}${sizeText} -> m4b @ ${bitrate})`);
           if (await startEncode(item, bitrate)) {
-            pendingConversions.set(item.id, {
+            addPending(item.id, {
               title: item.title,
               metadataKey: item.metadataKey,
               startedAt: new Date().toISOString(),
@@ -668,7 +812,7 @@ async function processSingleFileItems(slotsAvailable, activeItemIds, embedBusyIt
           log(`Starting metadata embed: ${item.title} (differs in: ${differences.join(', ')})`);
           try {
             await axios.post(`${DOMAIN}/api/tools/item/${item.id}/embed-metadata?backup=0`, null, { headers });
-            pendingConversions.set(item.id, {
+            addPending(item.id, {
               title: item.title,
               metadataKey: item.metadataKey,
               startedAt: new Date().toISOString(),
@@ -691,7 +835,8 @@ async function processSingleFileItems(slotsAvailable, activeItemIds, embedBusyIt
         checkedSingleFileItems.set(item.id, item.updatedAt);
       }
 
-      if (items.length < 100) break; // last page
+      // MAX_PAGES guards against a server that ignores `page`
+      if (!hasMore || rawCount === 0 || page + 1 >= MAX_PAGES) break;
       page++;
     }
   }
@@ -726,6 +871,25 @@ async function getActiveConversions() {
   }
 }
 
+// Forget failure counts of books that were deleted from Audiobookshelf, so
+// failures.json doesn't collect dead entries forever. Only a 404 counts as
+// deleted; any other error keeps the entry. Books ABS merely marks as
+// missing still exist and are kept.
+async function pruneDeletedFailures() {
+  let pruned = 0;
+  for (const [itemId, entry] of [...failureCounts]) {
+    try {
+      await axios.get(`${DOMAIN}/api/items/${itemId}`, { headers });
+    } catch (error) {
+      if (error.response?.status !== 404) continue;
+      failureCounts.delete(itemId);
+      pruned++;
+      log(`Forgot failure count of "${entry.title || itemId}", the book no longer exists in Audiobookshelf`);
+    }
+  }
+  if (pruned > 0) saveFailureCounts();
+}
+
 async function start() {
   // Without the task list neither free slots nor "no longer active" can be
   // known, and guessing could start duplicate encodes, so wait for next cycle
@@ -735,6 +899,7 @@ async function start() {
 
   // Determine the outcome of conversions we started
   await processPendingConversions(activeItemIds, embedBusyItemIds);
+  await pruneDeletedFailures();
 
   let slotsAvailable = MAX_PARALLEL_CONVERSIONS - activeCount;
   log(`Active conversions: ${activeCount}, available slots: ${slotsAvailable}`);
@@ -787,7 +952,7 @@ async function start() {
         // Without the file list we can't rule out m4b parts, so don't risk a merge
         if (sourceFiles === null) continue;
         if (sourceFiles.some(file => file.path?.toLowerCase().endsWith('.m4b'))) {
-          log(`Skipping (contains an m4b file): ${item.title}`);
+          log(`Skipping (contains an m4b file): ${item.title} (${describeFiles(sourceFiles)})`);
           skippedM4bItems.add(item.id);
           continue;
         }
@@ -815,10 +980,10 @@ async function start() {
         }
       }
 
-      log('Starting conversion: ' + item.title);
+      log(`Starting conversion: ${item.title} (${sourceFiles ? describeFiles(sourceFiles) : 'file info unavailable'}, ${bitrate})`);
       // A rejected start doesn't use up a slot, so the next book can have it
       if (!(await startEncode(item, bitrate))) continue;
-      pendingConversions.set(item.id, {
+      addPending(item.id, {
         title: item.title,
         metadataKey: item.metadataKey,
         startedAt: new Date().toISOString(),
@@ -838,8 +1003,12 @@ async function start() {
     embedsStarted = result.embedsStarted;
   }
 
-  const embedText = EMBED_METADATA ? `, ${embedsStarted} metadata embed(s)` : '';
-  log(`Conversion cycle complete: ${totalStarted} conversion(s)${embedText} started`);
+  if (totalStarted === 0 && embedsStarted === 0 && pendingConversions.size === 0) {
+    log('Conversion cycle complete: no audiobooks to convert');
+  } else {
+    const embedText = EMBED_METADATA ? `, ${embedsStarted} metadata embed(s)` : '';
+    log(`Conversion cycle complete: ${totalStarted} conversion(s)${embedText} started`);
+  }
 }
 
 // Live progress from Audiobookshelf's Socket.IO feed. ABS doesn't include
