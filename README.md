@@ -186,6 +186,10 @@ Many books don't need a conversion, but the tags embedded in their file are outd
 - Books whose tags already match are remembered, but are checked again automatically when they change in Audiobookshelf — edit a book's metadata and it gets embedded on the next scan
 - Only books in their own folder are supported; a single audio file stored directly in the library folder can't be rescanned by Audiobookshelf, so it is skipped with a note in the log
 
+## License
+
+Released under the [MIT License](LICENSE).
+
 ## Acknowledgements
 
 * [audiobookshelf](https://github.com/advplyr/audiobookshelf)
